@@ -1,0 +1,406 @@
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+//! Parametros y esquemas de las 7 tools MCP.
+//! Cada struct tiene todos sus campos obligatorios (`required`).
+
+use nemo_core::error::GateError;
+use nemo_core::types::Verdict;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// 1. repo_status: estado bruto de un repositorio.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct RepoStatusParams {
+    pub repo: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, JsonSchema)]
+pub struct RepoStatusResult {
+    pub repo: String,
+    pub allowed: bool,
+    pub auto_merge: bool,
+    pub branch: Option<String>,
+    pub clean: bool,
+}
+
+/// 2. lock_scope: bloquea el alcance de un cambio.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct LockScopeParams {
+    pub repo: String,
+    pub scope: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, JsonSchema)]
+pub struct LockScopeResult {
+    pub repo: String,
+    pub scope: String,
+    pub locked: bool,
+    pub gate_mask: u8,
+}
+
+/// 3. run_gates: ejecuta todas las puertas de un PR.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct RunGatesParams {
+    pub repo: String,
+    pub pr: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, JsonSchema)]
+pub struct RunGatesResult {
+    pub repo: String,
+    pub pr: u64,
+    pub policy_ok: bool,
+    pub human_gate_required: bool,
+    pub domain_mix_violation: bool,
+    pub ci_green: bool,
+    pub gate_mask: u8,
+}
+
+/// 4. audit_snapshot: instantanea de auditoria.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct AuditSnapshotParams {
+    pub repo: String,
+    pub pr: Option<u64>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, JsonSchema)]
+pub struct AuditSnapshotResult {
+    pub snapshot: serde_json::Value,
+}
+
+/// 5. diff_symbol: analiza un simbolo en el diff.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct DiffSymbolParams {
+    pub repo: String,
+    pub symbol: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, JsonSchema)]
+pub struct DiffSymbolResult {
+    pub repo: String,
+    pub symbol: String,
+    pub found: bool,
+    pub files: Vec<String>,
+}
+
+/// 6. submit_verdict: envia un veredicto de revision.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct SubmitVerdictParams {
+    pub repo: String,
+    pub pr: u64,
+    pub verdict: String,
+    #[serde(default)]
+    pub body: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, JsonSchema)]
+pub struct SubmitVerdictResult {
+    pub repo: String,
+    pub pr: u64,
+    pub posted: bool,
+    pub review_id: Option<u64>,
+    pub event: String,
+}
+
+/// 7. merge_pr: ejecuta PUT /merge (squash).
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct MergePrParams {
+    pub repo: String,
+    pub pr: u64,
+    pub expected_head_sha: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, JsonSchema)]
+pub struct MergePrResult {
+    pub repo: String,
+    pub pr: u64,
+    pub merge_sha: String,
+    pub method: String,
+}
+
+/// 8. repo_tree: lista el arbol de archivos de un repositorio local.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct RepoTreeParams {
+    pub repo: String,
+    #[serde(default)]
+    pub subpath: String,
+    #[serde(default)]
+    pub max_depth: u32,
+}
+
+#[derive(Debug, Clone, serde::Serialize, JsonSchema)]
+pub struct RepoTreeResult {
+    pub repo: String,
+    pub entries: Vec<String>,
+}
+
+/// 9. file_read: lee un rango de lineas de un archivo local del repositorio.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct FileReadParams {
+    pub repo: String,
+    pub path: String,
+    #[serde(default)]
+    pub start_line: u64,
+    #[serde(default)]
+    pub end_line: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, JsonSchema)]
+pub struct FileReadResult {
+    pub path: String,
+    pub total_lines: u64,
+    pub lines: Vec<(u64, String)>,
+}
+
+/// 10. repos_list: lista repos locales y remotos.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct ReposListParams {
+    pub include_remote: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, JsonSchema)]
+pub struct ReposListEntry {
+    pub name: String,
+    pub branch: Option<String>,
+    pub dirty: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, JsonSchema)]
+pub struct ReposListResult {
+    pub repos: Vec<ReposListEntry>,
+}
+
+/// 11. repo_search: busca texto en archivos de un repositorio local.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct RepoSearchParams {
+    pub repo: String,
+    pub query: String,
+    #[serde(default)]
+    pub max_hits: usize,
+}
+
+#[derive(Debug, Clone, serde::Serialize, JsonSchema)]
+pub struct RepoSearchHit {
+    pub f: String,
+    pub ln: u64,
+    pub txt: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, JsonSchema)]
+pub struct RepoSearchResult {
+    pub hits: Vec<RepoSearchHit>,
+}
+
+/// 12. repo_sync_diff: contrasta estado local con head remoto de GitHub.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct RepoSyncDiffParams {
+    pub repo: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, JsonSchema)]
+pub struct RepoSyncDiffResult {
+    pub repo: String,
+    pub branch: String,
+    pub local_sha: String,
+    pub remote_sha: String,
+    pub sha_match: bool,
+    pub ahead: u64,
+    pub behind: u64,
+    pub dirty_files: Vec<String>,
+    pub diff_stat: String,
+    pub in_sync: bool,
+}
+
+/// 13. read_ai_map: lee el fichero .nemo/MAP.sil de un repositorio local.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct ReadAiMapParams {
+    pub repo: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, JsonSchema)]
+pub struct ReadAiMapResult {
+    pub repo: String,
+    pub path: String,
+    pub bytes: u64,
+    pub content: String,
+}
+
+/// 14. run_local_gate: ejecuta una puerta local cerrada (cargo check/clippy/test/build)
+///     sobre la copia de trabajo de un repositorio permitido.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct RunLocalGateParams {
+    pub repo: String,
+    pub gate: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, JsonSchema)]
+pub struct RunLocalGateResult {
+    pub repo: String,
+    pub gate: String,
+    pub ok: bool,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub truncated: bool,
+}
+
+/// 15. dispatch_opencode: ejecuta una tarea de OpenCode en un repositorio local.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct DispatchOpencodeParams {
+    pub repo: String,
+    pub task_prompt: String,
+    #[serde(default)]
+    pub allowed_files: Vec<String>,
+    #[serde(default)]
+    pub timeout_secs: u64,
+    #[serde(default)]
+    pub async_mode: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, JsonSchema)]
+pub struct DispatchOpencodeResult {
+    pub repo: String,
+    pub ok: bool,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct OpencodeJobStatusParams {
+    pub job_id: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, JsonSchema)]
+pub struct OpencodeJobStatusResult {
+    pub job_id: String,
+    pub repo: String,
+    pub status: String,
+    pub ok: Option<bool>,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Registro de esquemas JSON de las 15 tools (autogenerado por schemars).
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolSchema {
+    pub name: &'static str,
+    pub description: &'static str,
+    #[serde(rename = "inputSchema")]
+    pub input_schema: serde_json::Value,
+}
+
+fn schema_to_value<T: JsonSchema>() -> Result<Value, GateError> {
+    let schema = schemars::schema_for!(T);
+    serde_json::to_value(&schema).map_err(|error| {
+        GateError::GithubApi(format!("no se pudo serializar el esquema: {error}"))
+    })
+}
+
+pub fn all_tool_schemas() -> Result<Vec<ToolSchema>, GateError> {
+    Ok(vec![
+        ToolSchema {
+            name: "repo_status",
+            description: "Consulta el estado de politica de un repositorio",
+            input_schema: schema_to_value::<RepoStatusParams>()?,
+        },
+        ToolSchema {
+            name: "lock_scope",
+            description: "Bloquea y valida el alcance de un cambio",
+            input_schema: schema_to_value::<LockScopeParams>()?,
+        },
+        ToolSchema {
+            name: "run_gates",
+            description: "Ejecuta todas las puertas de un pull request",
+            input_schema: schema_to_value::<RunGatesParams>()?,
+        },
+        ToolSchema {
+            name: "audit_snapshot",
+            description: "Genera una instantanea de auditoria de un repositorio/PR",
+            input_schema: schema_to_value::<AuditSnapshotParams>()?,
+        },
+        ToolSchema {
+            name: "diff_symbol",
+            description: "Busca un simbolo dentro del diff de un repositorio",
+            input_schema: schema_to_value::<DiffSymbolParams>()?,
+        },
+        ToolSchema {
+            name: "submit_verdict",
+            description: "Envia un veredicto de revision a un pull request",
+            input_schema: schema_to_value::<SubmitVerdictParams>()?,
+        },
+        ToolSchema {
+            name: "merge_pr",
+            description: "Ejecuta merge (squash) de un pull request tras verificar el SHA",
+            input_schema: schema_to_value::<MergePrParams>()?,
+        },
+        ToolSchema {
+            name: "repo_tree",
+            description: "Lista el arbol de archivos de un repositorio local",
+            input_schema: schema_to_value::<RepoTreeParams>()?,
+        },
+        ToolSchema {
+            name: "file_read",
+            description: "Lee un rango de lineas de un archivo local del repositorio",
+            input_schema: schema_to_value::<FileReadParams>()?,
+        },
+        ToolSchema {
+            name: "repos_list",
+            description: "Lista repos locales y remotos",
+            input_schema: schema_to_value::<ReposListParams>()?,
+        },
+        ToolSchema {
+            name: "repo_search",
+            description: "Busca texto en archivos de un repositorio local",
+            input_schema: schema_to_value::<RepoSearchParams>()?,
+        },
+        ToolSchema {
+            name: "repo_sync_diff",
+            description: "Contrasta estado local con head remoto de GitHub",
+            input_schema: schema_to_value::<RepoSyncDiffParams>()?,
+        },
+        ToolSchema {
+            name: "read_ai_map",
+            description: "Lee el fichero .nemo/MAP.sil de un repositorio local",
+            input_schema: schema_to_value::<ReadAiMapParams>()?,
+        },
+        ToolSchema {
+            name: "run_local_gate",
+            description: "Ejecuta una puerta local cerrada (cargo check/clippy/test/build_silicon) en un repositorio local",
+            input_schema: schema_to_value::<RunLocalGateParams>()?,
+        },
+        ToolSchema {
+            name: "dispatch_opencode",
+            description: "Ejecuta una tarea de OpenCode en un repositorio local con alcance auditado",
+            input_schema: schema_to_value::<DispatchOpencodeParams>()?,
+        },
+        ToolSchema {
+            name: "opencode_job_status",
+            description: "Consulta el estado y salida de un trabajo asincrono de dispatch_opencode",
+            input_schema: schema_to_value::<OpencodeJobStatusParams>()?,
+        },
+    ])
+}
+
+pub fn parse_verdict(value: &str) -> Result<Verdict, nemo_core::error::GateError> {
+    match value {
+        "approve" => Ok(Verdict::Approve),
+        "request_changes" => Ok(Verdict::RequestChanges),
+        "merge" => Ok(Verdict::Merge),
+        other => Err(nemo_core::error::GateError::PolicyDenied(format!(
+            "veredicto invalido: {other} (use approve, request_changes o merge)"
+        ))),
+    }
+}

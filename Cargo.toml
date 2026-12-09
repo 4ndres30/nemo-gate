@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nemo-core",
+    "crates/nemo-gate",
+    "crates/nex0-kernels",
+]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

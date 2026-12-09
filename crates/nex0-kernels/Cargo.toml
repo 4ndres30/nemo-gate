@@ -1,0 +1,12 @@
+[package]
+name = "nex0-kernels"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = ["cpu-avx2"]
+cpu-avx2 = []
+gpu = []
+
+[lib]
+path = "src/lib.rs"

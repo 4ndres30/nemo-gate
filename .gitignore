@@ -1,0 +1,8 @@
+/target/
+.env
+.env.*
+*.pem
+*.key
+*.log
+.nemo/nemo-idx.bin
+*.tmp

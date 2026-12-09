@@ -1,0 +1,14 @@
+H|repo=4ndres30/nemo-gate|root=/home/javier-h/Proyectos/nemo-gate|lang=rust2021|schema=ngm/1|gen=3|policy=policy.yaml
+HW|cpu=i5-10300H|cores=4C/8T|isa=AVX2,FMA,BMI2,POPCNT,AES-NI|cache=L1d:32K,L2:256K,L3:8M,line:64B|gpu=GTX1650-4G-Optimus|os=Ubuntu
+INV|deny=clippy::unwrap_used,clippy::expect_used,clippy::panic|no_shell=true|stdout_clean=true|forbid=.env,.env.*,.github/workflows/**,**/*.pem,**/*.key
+C|nemo-core|crates/nemo-core|policy,git_cli,types,error
+C|nemo-gate|crates/nemo-gate|main,http,oauth,mcp,mcp_tools,github
+C|nex0-kernels|crates/nex0-kernels|simd_avx2_stub
+F|crates/nemo-gate/src/main.rs|1-140|tokio_multi_thread(4w@84),stdio,http_boot
+F|crates/nemo-gate/src/http.rs|1-629|build_response(518-575),validate_oauth_request(591-612),constant_time_eq(579-587),mcp_handler_path(460)
+F|crates/nemo-gate/src/mcp.rs|1-1466|normalize_slug(58),CachedIndex(52),AppState(76),get_or_build_index(254),tool_repo_search(734),tool_dispatch_opencode(945),audit_git_changes(1165),truncate_tail_utf8(1221),to_value(1252),normalize_json_schema(1267),normalize_type(1296),is_ignored_dir(1323),collect_tree(1329)
+F|crates/nex0-kernels/src/simd.rs|1-414|should_use_gpu(18),count_newlines(46),find_substring_all(127),byte_offset_to_line_col(240)
+F|crates/nemo-core/src/index.rs|1-713|build(70),file_count(215),search(454)
+F|crates/nemo-gate/src/mcp_tools.rs|1-376|tool_schemas(287-366),read_ai_map(217-229),run_local_gate(234-251),dispatch_opencode(252-286)
+F|crates/nemo-gate/Cargo.toml|1-28|tokio_features(13)
+OP|clippy=cargo clippy --workspace --all-targets -- -D warnings|test=cargo test --workspace|build=cargo build --release
