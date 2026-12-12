@@ -238,7 +238,6 @@ fn build_opencode_command(
         // Monta configuracion/registro necesarios en solo lectura.
         for rel in [
             ".config/opencode",
-            ".local/share/opencode",
             ".cargo/registry",
             ".opencode/bin",
             ".cargo/bin",
@@ -251,10 +250,18 @@ fn build_opencode_command(
                 b.args(["--ro-bind", &s, &s]);
             }
         }
-        let oc_log = real_home_path.join(".local/share/opencode/log");
-        if oc_log.is_dir() {
-            let s = oc_log.to_string_lossy().to_string();
-            b.args(["--size", "67108864", "--tmpfs", &s]);
+        // .local/share/opencode queda RW dentro del HOME efimero (log, SQLite, storage)
+        // montando en RO solo auth.json y bin/ si existen en el host.
+        let _ = std::fs::create_dir_all(ephemeral_home.join(".local/share/opencode"));
+        let oc_auth = real_home_path.join(".local/share/opencode/auth.json");
+        if oc_auth.is_file() {
+            let s = oc_auth.to_string_lossy().to_string();
+            b.args(["--ro-bind", &s, &s]);
+        }
+        let oc_bin = real_home_path.join(".local/share/opencode/bin");
+        if oc_bin.is_dir() {
+            let s = oc_bin.to_string_lossy().to_string();
+            b.args(["--ro-bind", &s, &s]);
         }
         apply_safe_env(&mut b, Some(&real_home));
     } else {
