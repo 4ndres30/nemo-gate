@@ -251,6 +251,11 @@ fn build_opencode_command(
                 b.args(["--ro-bind", &s, &s]);
             }
         }
+        let oc_log = real_home_path.join(".local/share/opencode/log");
+        if oc_log.is_dir() {
+            let s = oc_log.to_string_lossy().to_string();
+            b.args(["--size", "67108864", "--tmpfs", &s]);
+        }
         apply_safe_env(&mut b, Some(&real_home));
     } else {
         apply_safe_env(&mut b, Some(&eph_str));
