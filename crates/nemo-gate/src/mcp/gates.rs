@@ -14,8 +14,6 @@ use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
-/// Entrada de un comando allowlisted en `.nemo/gates.yaml`.
-/// Acepta tanto `nombre: [argv...]` como `nombre: { argv: [...] }`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 enum GateEntry {
@@ -28,9 +26,6 @@ struct GatesFile {
     gates: HashMap<String, GateEntry>,
 }
 
-/// Carga `.nemo/gates.yaml` del repositorio destino y devuelve
-/// `nombre_de_puerta -> argv`. Si el archivo no existe, devuelve un mapa vacio
-/// para que el caller use el fallback de puertas hardcodeadas.
 pub(crate) fn load_gate_commands(
     repo_root: &Path,
 ) -> Result<HashMap<String, Vec<String>>, GateError> {
@@ -39,9 +34,8 @@ pub(crate) fn load_gate_commands(
         Ok(t) => t,
         Err(_) => return Ok(HashMap::new()),
     };
-    let file: GatesFile = serde_yml::from_str(&text).map_err(|error| {
-        GateError::PolicyDenied(format!("gates.yaml invalido: {error}"))
-    })?;
+    let file: GatesFile = serde_yml::from_str(&text)
+        .map_err(|error| GateError::PolicyDenied(format!("gates.yaml invalido: {error}")))?;
     let mut out = HashMap::new();
     for (name, entry) in file.gates {
         let argv = match entry {
@@ -56,12 +50,11 @@ pub(crate) fn load_gate_commands(
 impl AppState {
     pub(super) async fn tool_repo_status(&self, params: Value) -> Result<Value, GateError> {
         let p: RepoStatusParams = from_value(params).map_err(|error| {
-            GateError::GithubApi(format!("parametros repo_status invalidos: {error}"))
+            GateError::InvalidParams(format!("parametros repo_status invalidos: {error}"))
         })?;
         let slug_str = normalize_slug(&p.repo);
-        let slug = RepoSlug::new(&slug_str).map_err(|error| {
-            GateError::PolicyDenied(format!("repo invalido: {error}"))
-        })?;
+        let slug = RepoSlug::new(&slug_str)
+            .map_err(|error| GateError::PolicyDenied(format!("repo invalido: {error}")))?;
         let policy = self.load_policy()?;
         let allowed = policy.validate_repo(&slug).is_ok();
         let auto_merge = policy.auto_merge_enabled(&slug);
@@ -99,14 +92,13 @@ impl AppState {
 
     pub(super) async fn tool_lock_scope(&self, params: Value) -> Result<Value, GateError> {
         let p: LockScopeParams = from_value(params).map_err(|error| {
-            GateError::GithubApi(format!("parametros lock_scope invalidos: {error}"))
+            GateError::InvalidParams(format!("parametros lock_scope invalidos: {error}"))
         })?;
         let slug_str = normalize_slug(&p.repo);
-        let slug = RepoSlug::new(&slug_str).map_err(|error| {
-            GateError::PolicyDenied(format!("repo invalido: {error}"))
-        })?;
+        let slug = RepoSlug::new(&slug_str)
+            .map_err(|error| GateError::PolicyDenied(format!("repo invalido: {error}")))?;
         let policy = self.load_policy()?;
-        policy.validate_repo(&slug)?;
+        policy.check_writable(&slug)?;
         let paths: Vec<String> = p
             .scope
             .split(',')
@@ -154,14 +146,12 @@ impl AppState {
             }
         }
         policy.check_forbidden(&paths)?;
-        policy.check_domains(&paths)?;
-        let human = policy.human_gate_required(&paths);
+        policy.check_domains(&slug, &paths)?;
+        let human = policy.human_gate_required(&slug, &paths);
         let mut mask = GateMask::empty();
+        mask.insert(GateMask::from_bits_truncate(GateMask::SCOPE_LOCKED));
+        mask.insert(GateMask::from_bits_truncate(GateMask::POLICY_OK));
         if !human {
-            mask.insert(GateMask::from_bits_truncate(GateMask::SCOPE_LOCKED));
-            mask.insert(GateMask::from_bits_truncate(GateMask::POLICY_OK));
-        }
-        if human {
             mask.insert(GateMask::from_bits_truncate(GateMask::HUMAN_GATE_OK));
         }
         to_value(LockScopeResult {
@@ -174,15 +164,13 @@ impl AppState {
 
     pub(super) async fn tool_run_gates(&self, params: Value) -> Result<Value, GateError> {
         let p: RunGatesParams = from_value(params).map_err(|error| {
-            GateError::GithubApi(format!("parametros run_gates invalidos: {error}"))
+            GateError::InvalidParams(format!("parametros run_gates invalidos: {error}"))
         })?;
         let slug_str = normalize_slug(&p.repo);
-        let slug = RepoSlug::new(&slug_str).map_err(|error| {
-            GateError::PolicyDenied(format!("repo invalido: {error}"))
-        })?;
-        let pr = PrNumber::new(p.pr).map_err(|error| {
-            GateError::PolicyDenied(format!("pr invalido: {error}"))
-        })?;
+        let slug = RepoSlug::new(&slug_str)
+            .map_err(|error| GateError::PolicyDenied(format!("repo invalido: {error}")))?;
+        let pr = PrNumber::new(p.pr)
+            .map_err(|error| GateError::PolicyDenied(format!("pr invalido: {error}")))?;
         let policy = self.load_policy()?;
         policy.validate_repo(&slug)?;
 
@@ -191,14 +179,10 @@ impl AppState {
             .as_ref()
             .ok_or_else(|| GateError::GithubApi("cliente GitHub no disponible".to_string()))?;
         let pr_info = client.inspect_pr(&slug, pr).await?;
-        let changed_files: Vec<String> = pr_info
-            .files
-            .iter()
-            .map(|f| f.filename.clone())
-            .collect();
+        let changed_files: Vec<String> = pr_info.files.iter().map(|f| f.filename.clone()).collect();
         policy.check_forbidden(&changed_files)?;
-        policy.check_domains(&changed_files)?;
-        let human = policy.human_gate_required(&changed_files);
+        policy.check_domains(&slug, &changed_files)?;
+        let human = policy.human_gate_required(&slug, &changed_files);
         let limits_ok = policy
             .check_limits(pr_info.additions + pr_info.deletions, pr_info.changed_files)
             .is_ok();
@@ -229,19 +213,20 @@ impl AppState {
 
     pub(super) async fn tool_audit_snapshot(&self, params: Value) -> Result<Value, GateError> {
         let p: AuditSnapshotParams = from_value(params).map_err(|error| {
-            GateError::GithubApi(format!("parametros audit_snapshot invalidos: {error}"))
+            GateError::InvalidParams(format!("parametros audit_snapshot invalidos: {error}"))
         })?;
         let slug_str = normalize_slug(&p.repo);
-        let slug = RepoSlug::new(&slug_str).map_err(|error| {
-            GateError::PolicyDenied(format!("repo invalido: {error}"))
-        })?;
+        let slug = RepoSlug::new(&slug_str)
+            .map_err(|error| GateError::PolicyDenied(format!("repo invalido: {error}")))?;
         let policy = self.load_policy()?;
         policy.validate_repo(&slug)?;
         let mut mask = GateMask::empty();
         mask.insert(GateMask::from_bits_truncate(GateMask::POLICY_OK));
-        let pr_number = p.pr.map(PrNumber::new).transpose().map_err(|error| {
-            GateError::PolicyDenied(format!("pr invalido: {error}"))
-        })?;
+        let pr_number = p
+            .pr
+            .map(PrNumber::new)
+            .transpose()
+            .map_err(|error| GateError::PolicyDenied(format!("pr invalido: {error}")))?;
         if let Some(pr) = pr_number {
             let github = self.github.lock().await;
             let client = github
@@ -249,14 +234,11 @@ impl AppState {
                 .ok_or_else(|| GateError::GithubApi("cliente GitHub no disponible".to_string()))?;
             let pr_info = client.inspect_pr(&slug, pr).await?;
             drop(github);
-            let changed_files: Vec<String> = pr_info
-                .files
-                .iter()
-                .map(|f| f.filename.clone())
-                .collect();
+            let changed_files: Vec<String> =
+                pr_info.files.iter().map(|f| f.filename.clone()).collect();
             let total_lines = pr_info.additions.saturating_add(pr_info.deletions);
-            let human_gate_required = policy.human_gate_required(&changed_files);
-            let domain_mix_violation = policy.check_domains(&changed_files).is_err();
+            let human_gate_required = policy.human_gate_required(&slug, &changed_files);
+            let domain_mix_violation = policy.check_domains(&slug, &changed_files).is_err();
             let snapshot = AuditSnapshot {
                 repo: slug,
                 head_sha: pr_info.head_sha,
@@ -271,7 +253,6 @@ impl AppState {
             let value = to_value(&snapshot)?;
             return to_value(AuditSnapshotResult { snapshot: value });
         }
-        // Sin PR: leer el estado local real del repositorio.
         if let Some(repo_root) = policy.local_path(&slug) {
             let root_path = Path::new(repo_root);
             if root_path.is_dir() {
@@ -304,8 +285,7 @@ impl AppState {
                     }
                     let dirty_output =
                         git_cli::git_status_porcelain(root_path).unwrap_or_default();
-                    let (_all_dirty, untracked) =
-                        git_cli::parse_porcelain_v2_paths(&dirty_output);
+                    let (_all_dirty, untracked) = git_cli::parse_porcelain_v2_paths(&dirty_output);
                     for rel_path in &untracked {
                         changed_files_set.insert(rel_path.clone());
                         total_lines = total_lines.saturating_add(
@@ -313,8 +293,8 @@ impl AppState {
                         );
                     }
                     let changed_files: Vec<String> = changed_files_set.into_iter().collect();
-                    let human_gate_required = policy.human_gate_required(&changed_files);
-                    let domain_mix_violation = policy.check_domains(&changed_files).is_err();
+                    let human_gate_required = policy.human_gate_required(&slug, &changed_files);
+                    let domain_mix_violation = policy.check_domains(&slug, &changed_files).is_err();
                     let snapshot = AuditSnapshot {
                         repo: slug,
                         head_sha,
@@ -331,9 +311,8 @@ impl AppState {
                 }
             }
         }
-        let head_sha = Sha40::new("0".repeat(40)).map_err(|error| {
-            GateError::PolicyDenied(format!("sha invalido: {error}"))
-        })?;
+        let head_sha = Sha40::new("0".repeat(40))
+            .map_err(|error| GateError::PolicyDenied(format!("sha invalido: {error}")))?;
         let snapshot = AuditSnapshot {
             repo: slug,
             head_sha,
@@ -351,20 +330,17 @@ impl AppState {
 
     pub(super) async fn tool_diff_symbol(&self, params: Value) -> Result<Value, GateError> {
         let p: DiffSymbolParams = from_value(params).map_err(|error| {
-            GateError::GithubApi(format!("parametros diff_symbol invalidos: {error}"))
+            GateError::InvalidParams(format!("parametros diff_symbol invalidos: {error}"))
         })?;
         let slug_str = normalize_slug(&p.repo);
-        let slug = RepoSlug::new(&slug_str).map_err(|error| {
-            GateError::PolicyDenied(format!("repo invalido: {error}"))
-        })?;
+        let slug = RepoSlug::new(&slug_str)
+            .map_err(|error| GateError::PolicyDenied(format!("repo invalido: {error}")))?;
         let policy = self.load_policy()?;
         policy.validate_repo(&slug)?;
         let mut files: Vec<String> = Vec::new();
         if let Some(repo_root) = policy.local_path(&slug) {
             let root_path = Path::new(repo_root);
             if root_path.is_dir() {
-                // Busca el simbolo en los hunks del working tree y del index.
-                // Comandos sin salida (o que fallan) no se propagan como error.
                 for diff in [
                     git_cli::git_diff(root_path),
                     git_cli::git_diff_cached(root_path),
@@ -387,8 +363,6 @@ impl AppState {
         })
     }
 
-    /// Extrae de un diff unificado los archivos cuyas lineas anadidas (`+`,
-    /// salvo la cabecera `+++`) contienen `symbol`.
     fn symbol_files_in_diff(diff: &str, symbol: &str, found_files: &mut Vec<String>) {
         let mut current_file: Option<String> = None;
         for line in diff.lines() {
@@ -404,18 +378,16 @@ impl AppState {
 
     pub(super) async fn tool_submit_verdict(&self, params: Value) -> Result<Value, GateError> {
         let p: SubmitVerdictParams = from_value(params).map_err(|error| {
-            GateError::GithubApi(format!("parametros submit_verdict invalidos: {error}"))
+            GateError::InvalidParams(format!("parametros submit_verdict invalidos: {error}"))
         })?;
         let slug_str = normalize_slug(&p.repo);
-        let slug = RepoSlug::new(&slug_str).map_err(|error| {
-            GateError::PolicyDenied(format!("repo invalido: {error}"))
-        })?;
-        let pr = PrNumber::new(p.pr).map_err(|error| {
-            GateError::PolicyDenied(format!("pr invalido: {error}"))
-        })?;
+        let slug = RepoSlug::new(&slug_str)
+            .map_err(|error| GateError::PolicyDenied(format!("repo invalido: {error}")))?;
+        let pr = PrNumber::new(p.pr)
+            .map_err(|error| GateError::PolicyDenied(format!("pr invalido: {error}")))?;
         let verdict = parse_verdict(&p.verdict)?;
         let policy = self.load_policy()?;
-        policy.validate_repo(&slug)?;
+        policy.check_writable(&slug)?;
         if verdict == Verdict::Merge && !policy.auto_merge_enabled(&slug) {
             return Err(GateError::PolicyDenied(format!(
                 "auto-merge no habilitado para {}",
@@ -459,20 +431,18 @@ impl AppState {
 
     pub(super) async fn tool_merge_pr(&self, params: Value) -> Result<Value, GateError> {
         let p: MergePrParams = from_value(params).map_err(|error| {
-            GateError::GithubApi(format!("parametros merge_pr invalidos: {error}"))
+            GateError::InvalidParams(format!("parametros merge_pr invalidos: {error}"))
         })?;
         let slug_str = normalize_slug(&p.repo);
-        let slug = RepoSlug::new(&slug_str).map_err(|error| {
-            GateError::PolicyDenied(format!("repo invalido: {error}"))
-        })?;
-        let pr = PrNumber::new(p.pr).map_err(|error| {
-            GateError::PolicyDenied(format!("pr invalido: {error}"))
-        })?;
+        let slug = RepoSlug::new(&slug_str)
+            .map_err(|error| GateError::PolicyDenied(format!("repo invalido: {error}")))?;
+        let pr = PrNumber::new(p.pr)
+            .map_err(|error| GateError::PolicyDenied(format!("pr invalido: {error}")))?;
         let expected_head = Sha40::new(&p.expected_head_sha).map_err(|error| {
             GateError::ShaMismatch(format!("expected_head_sha invalido: {error}"))
         })?;
         let policy = self.load_policy()?;
-        policy.validate_repo(&slug)?;
+        policy.check_writable(&slug)?;
         if !policy.auto_merge_enabled(&slug) {
             return Err(GateError::PolicyDenied(format!(
                 "auto-merge no habilitado para {}",
