@@ -6,6 +6,7 @@
 
 mod fs_tools;
 mod gates;
+mod host_cmd;
 mod host_status;
 mod opencode;
 mod schema;
@@ -169,6 +170,7 @@ impl AppState {
                     }));
                 }
                 schemas.push(host_status::host_status_tool_schema());
+                schemas.push(host_cmd::host_cmd_tool_schema());
                 Some(to_value(serde_json::json!({ "tools": schemas }))?)
             }
             "tools/call" => Some(self.handle_tool_call(params).await?),
@@ -198,6 +200,7 @@ impl AppState {
             "compute_math" => Some(self.tool_compute_math(params).await?),
             "compute_sim" => Some(self.tool_compute_sim(params).await?),
             "host_status" => Some(self.tool_host_status()?),
+            "host_cmd" => Some(self.tool_host_cmd(params).await?),
             _ => {
                 if is_notification {
                     None
@@ -262,6 +265,7 @@ impl AppState {
             "compute_math" => self.tool_compute_math(arguments).await,
             "compute_sim" => self.tool_compute_sim(arguments).await,
             "host_status" => self.tool_host_status(),
+            "host_cmd" => self.tool_host_cmd(arguments).await,
             _ => {
                 return Err(GateError::PolicyDenied(format!(
                     "herramienta desconocida: {name}"
@@ -391,6 +395,10 @@ impl AppState {
 
     fn tool_host_status(&self) -> Result<Value, GateError> {
         host_status::handle_host_status()
+    }
+
+    async fn tool_host_cmd(&self, params: Value) -> Result<Value, GateError> {
+        host_cmd::handle_host_cmd(self, params).await
     }
 }
 
