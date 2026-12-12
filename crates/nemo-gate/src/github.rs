@@ -598,21 +598,22 @@ impl GitHubClient {
 
     /// Busca código en un repositorio remoto de GitHub.
     ///
-    /// Consulta `GET /search/code?q={query}+repo:{repo}&per_page={max_hits}`
-    /// con header `Accept: application/vnd.github.text-match+json`, filtra
-    /// `forbidden_paths` y devuelve `[{"f","ln","txt"}]`.
+    /// Consulta `GET /search/code?q={query}+repo:{repo}&per_page={per_page}`
+    /// (`per_page` acotado a `1..=100`), filtra `forbidden_paths` y devuelve
+    /// `(hits, truncated)` usando `total_count` e `incomplete_results`.
     pub async fn search_repo_code(
         &self,
         repo: &RepoSlug,
         query: &str,
         max_hits: usize,
         forbidden_paths: &[String],
-    ) -> Result<Vec<SearchHit>, GateError> {
+    ) -> Result<(Vec<SearchHit>, bool), GateError> {
+        let per_page = max_hits.clamp(1, 100);
         let encoded_query = url_encode(&format!("{} repo:{}", query, repo.as_str()));
         let url = format!(
             "{GITHUB_API}/search/code?q={}&per_page={}",
             encoded_query,
-            max_hits
+            per_page
         );
         let mut request = self.inner.get(&url);
         request = request.header(
@@ -636,6 +637,15 @@ impl GitHubClient {
             .json()
             .await
             .map_err(|error| GateError::GithubApi(format!("respuesta de búsqueda inválida: {error}")))?;
+
+        let total_count = value
+            .get("total_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let incomplete_results = value
+            .get("incomplete_results")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
         let items = value
             .get("items")
@@ -668,7 +678,53 @@ impl GitHubClient {
             hits.push(SearchHit { f, ln, txt });
         }
 
-        Ok(hits)
+        let truncated =
+            incomplete_results || total_count > per_page as u64 || hits.len() > per_page;
+        hits.truncate(per_page);
+
+        Ok((hits, truncated))
+    }
+
+    /// Crea un repositorio para el usuario autenticado (POST /user/repos).
+    pub async fn create_repo(
+        &self,
+        slug: &RepoSlug,
+        description: Option<&str>,
+        private: bool,
+    ) -> Result<CreateRepoResult, GateError> {
+        let url = format!("{GITHUB_API}/user/repos");
+        let name = slug.name().to_string();
+        let payload = serde_json::json!({
+            "name": name,
+            "description": description,
+            "private": private,
+            "auto_init": false,
+        });
+        let response = self
+            .inner
+            .post(&url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|error| GateError::GithubApi(format!("POST {url} fallo: {error}")))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body_text = response.text().await.unwrap_or_default();
+            return Err(GateError::GithubApi(format!(
+                "POST {url} fallo HTTP {}: {}",
+                status, body_text
+            )));
+        }
+        let value: serde_json::Value = response.json().await.map_err(|error| {
+            GateError::GithubApi(format!("respuesta de create_repo invalida: {error}"))
+        })?;
+        let clone_url = value
+            .get("clone_url")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| GateError::GithubApi(format!("respuesta de create_repo sin clone_url: {value}")))?;
+        Ok(CreateRepoResult {
+            clone_url: clone_url.to_string(),
+        })
     }
 }
 
@@ -686,6 +742,12 @@ pub struct SearchHit {
     pub f: String,
     pub ln: u64,
     pub txt: String,
+}
+
+/// Resultado de crear un repositorio en GitHub (POST /user/repos).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateRepoResult {
+    pub clone_url: String,
 }
 
 /// Directorios ignorados al listar el árbol remoto.

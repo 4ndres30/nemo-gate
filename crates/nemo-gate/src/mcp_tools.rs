@@ -92,6 +92,9 @@ pub struct SubmitVerdictParams {
     pub verdict: String,
     #[serde(default)]
     pub body: String,
+    /// SHA esperado de la cabeza del PR para evitar races de escritura.
+    #[serde(default)]
+    pub expected_head_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, JsonSchema)]
@@ -268,6 +271,9 @@ pub struct DispatchOpencodeResult {
     pub stdout: String,
     pub stderr: String,
     pub truncated: bool,
+    /// Timeout efectivo usado (segundos), util para diagnósticos de timeout.
+    #[serde(default)]
+    pub effective_timeout_secs: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub job_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -289,8 +295,52 @@ pub struct OpencodeJobStatusResult {
     pub stdout: String,
     pub stderr: String,
     pub truncated: bool,
+    /// Timeout efectivo usado (segundos).
+    #[serde(default)]
+    pub effective_timeout_secs: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// Params de `create_repo`: crea un repositorio local y opcionalmente remoto.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct CreateRepoParams {
+    pub name: String,
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub create_remote: bool,
+    #[serde(default = "default_true")]
+    pub private: bool,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, JsonSchema)]
+pub struct CreateRepoResult {
+    pub repo: String,
+    pub local_path: String,
+    pub remote_created: bool,
+    pub clone_url: Option<String>,
+}
+
+/// Params de `file_write`: escribe un archivo en un repositorio permitido.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct FileWriteParams {
+    pub repo: String,
+    pub path: String,
+    pub content: String,
+    pub commit_message: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, JsonSchema)]
+pub struct FileWriteResult {
+    pub repo: String,
+    pub path: String,
+    pub committed: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Registro de esquemas JSON de las 15 tools (autogenerado por schemars).
@@ -390,6 +440,16 @@ pub fn all_tool_schemas() -> Result<Vec<ToolSchema>, GateError> {
             name: "opencode_job_status",
             description: "Consulta el estado y salida de un trabajo asincrono de dispatch_opencode",
             input_schema: schema_to_value::<OpencodeJobStatusParams>()?,
+        },
+        ToolSchema {
+            name: "create_repo",
+            description: "Crea un repositorio local (y opcionalmente remoto en GitHub) y lo registra en policy.yaml",
+            input_schema: schema_to_value::<CreateRepoParams>()?,
+        },
+        ToolSchema {
+            name: "file_write",
+            description: "Escribe un archivo dentro de un repositorio permitido, opcionalmente con commit",
+            input_schema: schema_to_value::<FileWriteParams>()?,
         },
     ])
 }

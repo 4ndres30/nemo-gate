@@ -7,6 +7,7 @@ pub mod github;
 pub mod http;
 pub mod mcp;
 pub mod mcp_tools;
+pub mod repo_ops;
 
 use nemo_core::error::GateError;
 use std::sync::Arc;

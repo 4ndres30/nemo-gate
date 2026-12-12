@@ -1,6 +1,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use crate::error::GateError;
+use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -77,6 +78,144 @@ pub fn remove_worktree(repo: &Path, slug: &str) -> Result<(), GateError> {
     Ok(())
 }
 
+/// Entrada de un `git diff --numstat`.
+pub struct NumstatEntry {
+    pub additions: Option<u64>,
+    pub deletions: Option<u64>,
+    pub path: String,
+    pub is_binary: bool,
+}
+
+/// Parsea la salida de `git diff --numstat`, soportando archivos binarios
+/// (`-\t-\t<path>`).
+pub fn parse_numstat(output: &str) -> Vec<NumstatEntry> {
+    let mut entries = Vec::new();
+    for line in output.split('\n') {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let is_binary = parts[0] == "-" && parts[1] == "-";
+        let additions = if is_binary {
+            None
+        } else {
+            parts[0].parse::<u64>().ok()
+        };
+        let deletions = if is_binary {
+            None
+        } else {
+            parts[1].parse::<u64>().ok()
+        };
+        entries.push(NumstatEntry {
+            additions,
+            deletions,
+            path: parts[2].to_string(),
+            is_binary,
+        });
+    }
+    entries
+}
+
+/// Parsea la salida de `git status --porcelain=v2` devolviendo
+/// `(all_dirty, untracked)`.
+pub fn parse_porcelain_v2_paths(output: &str) -> (Vec<String>, Vec<String>) {
+    let mut all_dirty = Vec::new();
+    let mut untracked = Vec::new();
+    for raw_line in output.split('\n') {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('#') || line.starts_with('!') {
+            continue;
+        }
+        if line.starts_with('?') {
+            let rest = line.strip_prefix('?').unwrap_or(line);
+            let path = rest.strip_prefix(' ').unwrap_or(rest);
+            all_dirty.push(path.to_string());
+            untracked.push(path.to_string());
+            continue;
+        }
+        if line.starts_with("1 ") {
+            // 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>
+            if let Some(path) = line.splitn(9, ' ').nth(8) {
+                all_dirty.push(path.to_string());
+            }
+            continue;
+        }
+        if line.starts_with("2 ") {
+            // 2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>\t<origPath>
+            if let Some(path_with_tab) = line.splitn(10, ' ').nth(9) {
+                let path = path_with_tab.split('\t').next().unwrap_or(path_with_tab);
+                all_dirty.push(path.to_string());
+            }
+            continue;
+        }
+        if line.starts_with("u ") {
+            // u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>
+            if let Some(path) = line.splitn(11, ' ').nth(10) {
+                all_dirty.push(path.to_string());
+            }
+            continue;
+        }
+    }
+    (all_dirty, untracked)
+}
+
+/// Cuenta lineas de texto de un archivo no trackeado.
+/// Devuelve 0 si esta vacio, no es legible o contiene byte NUL (`0`).
+pub fn count_untracked_text_lines(repo_path: &Path, rel_path: &str) -> u64 {
+    let full_path = repo_path.join(rel_path);
+    let content = match fs::read(&full_path) {
+        Ok(bytes) => bytes,
+        Err(_) => return 0,
+    };
+    if content.is_empty() || content.contains(&0) {
+        return 0;
+    }
+    let text = match String::from_utf8(content) {
+        Ok(text) => text,
+        Err(_) => return 0,
+    };
+    text.lines().count() as u64
+}
+
+/// Resuelve el `diff_stat` con cadena de fallback:
+/// `git diff --numstat @{u}` -> `git diff --numstat origin/<branch>`
+/// -> `git diff --numstat HEAD` -> `git diff --cached --numstat`
+/// + `git diff --numstat`.
+pub fn resolve_diff_stat(repo_path: &Path, branch: &str, has_head: bool) -> String {
+    let try_cmd = |args: &[&str]| -> Option<String> {
+        run_git(repo_path, args).ok().filter(|output| !output.is_empty())
+    };
+    if let Some(output) = try_cmd(&["diff", "--numstat", "@{u}"]) {
+        return output;
+    }
+    if !branch.is_empty() {
+        if let Some(output) = try_cmd(&["diff", "--numstat", &format!("origin/{branch}")]) {
+            return output;
+        }
+    }
+    if has_head {
+        if let Some(output) = try_cmd(&["diff", "--numstat", "HEAD"]) {
+            return output;
+        }
+    }
+    let cached = run_git(repo_path, &["diff", "--cached", "--numstat"]).unwrap_or_default();
+    let unstaged = run_git(repo_path, &["diff", "--numstat"]).unwrap_or_default();
+    let mut combined = String::new();
+    if !cached.is_empty() {
+        combined.push_str(&cached);
+        combined.push('\n');
+    }
+    combined.push_str(&unstaged);
+    combined
+}
+
 /// Estado de sincronizacion local de un repositorio git.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalSyncState {
@@ -90,37 +229,37 @@ pub struct LocalSyncState {
 
 /// Obtiene el estado de sincronizacion local de un repositorio.
 pub fn local_sync_state(repo_path: &Path) -> Result<LocalSyncState, GateError> {
-    let branch = run_git(repo_path, &["branch", "--show-current"])?;
-    let local_head_sha = run_git(repo_path, &["rev-parse", "HEAD"])?;
-    let dirty_output = run_git(repo_path, &["status", "--porcelain=v2"])?;
-    let dirty_files: Vec<String> = if dirty_output.is_empty() {
-        Vec::new()
-    } else {
-        dirty_output
-            .lines()
-            .filter(|line| !line.is_empty())
-            .map(|line| {
-                // porcelain v2: "1 <xy> <sub> <m> -> <path>" o "2 ..."
-                let parts: Vec<&str> = line.splitn(5, ' ').collect();
-                parts.last().copied().unwrap_or(line).to_string()
-            })
-            .collect()
-    };
+    let branch = run_git(repo_path, &["branch", "--show-current"]).unwrap_or_default();
+    let local_head_sha =
+        run_git(repo_path, &["rev-parse", "--verify", "HEAD"]).unwrap_or_default();
+    let dirty_output = run_git(
+        repo_path,
+        &["-c", "core.quotePath=false", "status", "--porcelain=v2"],
+    )
+    .unwrap_or_default();
+    let (dirty_files, _untracked) = parse_porcelain_v2_paths(&dirty_output);
 
-    // Intentar obtener upstream y ahead/behind
-    let (ahead, behind) = match run_git(repo_path, &["rev-list", "--left-right", "--count", "@{u}...HEAD"]) {
+    // parts[0] = behind (left of @{u}...HEAD), parts[1] = ahead (right).
+    let (ahead, behind) = match run_git(repo_path, &["rev-list", "--left-right", "--count", "@{u}...HEAD"])
+    {
         Ok(output) => {
             let parts: Vec<&str> = output.split('\t').collect();
-                let a = parts.first().copied().and_then(|v| v.parse().ok()).unwrap_or(0);
-                let b = parts.get(1).copied().and_then(|v| v.parse().ok()).unwrap_or(0);
-                (a, b)
+            let behind = parts
+                .first()
+                .copied()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let ahead = parts
+                .get(1)
+                .copied()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            (ahead, behind)
         }
         Err(_) => (0, 0),
     };
 
-    // diff_stat contra origin/<rama> si existe
-    let diff_stat = run_git(repo_path, &["diff", "--numstat", &format!("origin/{branch}")])
-        .unwrap_or_default();
+    let diff_stat = resolve_diff_stat(repo_path, &branch, !local_head_sha.is_empty());
 
     Ok(LocalSyncState {
         branch,
@@ -201,5 +340,131 @@ mod tests {
         };
         assert_eq!(err.code(), "E_GIT_EXEC");
         let _status = require_ok(git_status_porcelain(&repo));
+    }
+
+    #[test]
+    fn parse_porcelain_v2_paths_cubre_todos_los_registros() {
+        let output = "\
+# branch.oid abc\n\
+# branch.head master\n\
+# branch.upstream origin/master\n\
+# abandoned\n\
+\n\
+1 M? . 000000 000000 000000 000000 000000 src/lib.rs\r\n\
+2 M? . 000000 000000 000000 000000 000000 R100 src/lib.rs\torig.rs\r\n\
+u M? . 000000 000000 000000 000000 000000 000000 000000 conflicted.txt\r\n\
+? path con espacios.txt\r\n\
+! path ignorado\n\
+";
+        let (all, untracked) = parse_porcelain_v2_paths(output);
+        assert_eq!(
+            all,
+            vec![
+                "src/lib.rs",
+                "src/lib.rs",
+                "conflicted.txt",
+                "path con espacios.txt",
+            ]
+        );
+        assert_eq!(untracked, vec!["path con espacios.txt"]);
+    }
+
+    #[test]
+    fn parse_numstat_texto_y_binario() {
+        let output = "10\t5\tsrc/a.rs\n-\t-\tsrc/b.bin\n3\t0\tc d.rs\n";
+        let entries = parse_numstat(output);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].additions, Some(10));
+        assert_eq!(entries[0].deletions, Some(5));
+        assert_eq!(entries[0].path, "src/a.rs");
+        assert!(!entries[0].is_binary);
+        assert_eq!(entries[1].additions, None);
+        assert_eq!(entries[1].deletions, None);
+        assert_eq!(entries[1].path, "src/b.bin");
+        assert!(entries[1].is_binary);
+        assert_eq!(entries[2].additions, Some(3));
+        assert_eq!(entries[2].deletions, Some(0));
+        assert_eq!(entries[2].path, "c d.rs");
+        assert!(!entries[2].is_binary);
+    }
+
+    #[test]
+    fn count_untracked_text_lines_texto_y_binario() {
+        let tmp = require_ok(std::env::temp_dir().canonicalize());
+        let repo = tmp.join(format!("nemo-count-{}", std::process::id()));
+        require_ok(std::fs::create_dir_all(&repo));
+        let texto = repo.join("texto.txt");
+        require_ok(std::fs::write(&texto, "linea1\nlinea2\nlinea3\n"));
+        let binario = repo.join("binario.bin");
+        require_ok(std::fs::write(&binario, vec![0u8, 1, 2, 3]));
+        let vacio = repo.join("vacio.txt");
+        require_ok(std::fs::write(&vacio, ""));
+        assert_eq!(count_untracked_text_lines(&repo, "texto.txt"), 3);
+        assert_eq!(count_untracked_text_lines(&repo, "binario.bin"), 0);
+        assert_eq!(count_untracked_text_lines(&repo, "vacio.txt"), 0);
+        assert_eq!(count_untracked_text_lines(&repo, "noexiste.txt"), 0);
+    }
+
+    #[test]
+    fn local_sync_state_sin_remoto() {
+        let tmp = require_ok(std::env::temp_dir().canonicalize());
+        let repo = tmp.join(format!("nemo-noremote-{}", std::process::id()));
+        init_git_repo(&repo);
+        require_ok(std::fs::write(repo.join("staged.txt"), "staged\n"));
+        require_ok(run_git(&repo, &["add", "staged.txt"]));
+        require_ok(std::fs::write(repo.join("unstaged.txt"), "un\n"));
+        require_ok(std::fs::write(repo.join("untracked.txt"), "new\n"));
+        let state = require_ok(local_sync_state(&repo));
+        assert!(!state.branch.is_empty());
+        assert!(!state.local_head_sha.is_empty());
+        assert_eq!(state.ahead, 0);
+        assert_eq!(state.behind, 0);
+        let mut paths: Vec<&String> = state.dirty_files.iter().collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            vec![
+                &"staged.txt".to_string(),
+                &"unstaged.txt".to_string(),
+                &"untracked.txt".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn local_sync_state_con_origen() {
+        let tmp = require_ok(std::env::temp_dir().canonicalize());
+        let repo = tmp.join(format!("nemo-origin-{}", std::process::id()));
+        init_git_repo(&repo);
+        let branch = require_ok(current_branch(&repo));
+        let bare = tmp.join(format!("nemo-bare-{}", std::process::id()));
+        require_ok(std::fs::create_dir_all(&bare));
+        require_ok(run_git(&bare, &["init", "--bare", "--quiet"]));
+        require_ok(run_git(
+            &repo,
+            &["remote", "add", "origin", &bare.display().to_string()],
+        ));
+        require_ok(run_git(&repo, &["push", "--quiet", "-u", "origin", &branch]));
+        require_ok(std::fs::write(repo.join("extra.txt"), "extra\n"));
+        require_ok(run_git(&repo, &["add", "extra.txt"]));
+        require_ok(run_git(&repo, &["commit", "--quiet", "-m", "extra"]));
+        let state = require_ok(local_sync_state(&repo));
+        assert_eq!(state.ahead, 1);
+        assert_eq!(state.behind, 0);
+        assert!(!state.branch.is_empty());
+    }
+
+    #[test]
+    fn local_sync_state_repo_sin_head() {
+        let tmp = require_ok(std::env::temp_dir().canonicalize());
+        let repo = tmp.join(format!("nemo-nohead-{}", std::process::id()));
+        require_ok(std::fs::create_dir_all(&repo));
+        require_ok(run_git(&repo, &["init", "--quiet"]));
+        let state = require_ok(local_sync_state(&repo));
+        assert!(!state.branch.is_empty());
+        assert_eq!(state.local_head_sha, "");
+        assert_eq!(state.ahead, 0);
+        assert_eq!(state.behind, 0);
+        assert!(state.dirty_files.is_empty());
     }
 }

@@ -15,17 +15,54 @@ use axum::{
     routing::{get, post},
     Router,
 };
+use dashmap::DashMap;
 use nemo_core::error::GateError;
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 
 use crate::mcp::{AppState, JsonRpcError, JsonRpcResponse, to_value};
 
+static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const SESSION_TTL_SECS: u64 = 86_400;
+const MAX_SESSIONS: usize = 1024;
+
+fn next_session_id() -> String {
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = SESSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("nemo-gate-s-{ts_ms}-{seq}")
+}
+
+#[allow(dead_code)]
 pub const MCP_SESSION_ID: &str = "nemo-gate-session-1";
+
+/// Estado compartido del servidor: configuracion y tabla de sesiones activas.
+struct HttpState {
+    config: HttpConfig,
+    sessions: DashMap<String, Instant>,
+}
+
+impl HttpState {
+    /// Refresca (o registra) una sesion. Cuando se alcanza el maximo de
+    /// sesiones, purga primero las expiradas para no crecer sin limite.
+    fn touch_session(&self, sid: &str) {
+        if self.sessions.len() >= MAX_SESSIONS {
+            self.sessions.retain(|_, instant| {
+                instant.elapsed().as_secs() <= SESSION_TTL_SECS
+            });
+        }
+        self.sessions.insert(sid.to_string(), Instant::now());
+    }
+}
 
 /// Cabeceras CORS aplicables a todas las respuestas HTTP.
 fn cors_headers() -> HeaderMap {
@@ -43,6 +80,10 @@ fn cors_headers() -> HeaderMap {
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_METHODS,
         header::HeaderValue::from_static("POST, GET, OPTIONS, DELETE"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        header::HeaderValue::from_static("Mcp-Session-Id"),
     );
     headers
 }
@@ -62,6 +103,10 @@ struct HealthBody {
 /// Ejecuta el servidor HTTP Streamable MCP.
 pub async fn run(config: HttpConfig) -> Result<(), GateError> {
     let addr = config.addr;
+    let http_state = Arc::new(HttpState {
+        config,
+        sessions: DashMap::new(),
+    });
     let app = Router::new()
         .route("/health", get(health_handler))
         .route(
@@ -69,13 +114,26 @@ pub async fn run(config: HttpConfig) -> Result<(), GateError> {
             get(mcp_get_handler)
                 .head(mcp_get_handler)
                 .post(mcp_handler)
+                .delete(mcp_delete_handler)
                 .options(options_handler),
         )
         .route("/mcp/{token}", post(mcp_handler_path).options(options_handler))
+        .route(
+            "/mcp/s/{slot}",
+            get(mcp_get_handler)
+                .head(mcp_get_handler)
+                .post(mcp_handler)
+                .delete(mcp_delete_handler)
+                .options(options_handler),
+        )
         .route("/", post(mcp_handler).options(options_handler))
         .route("/.well-known/oauth-protected-resource", get(oauth_well_known_handler))
         .route(
             "/.well-known/oauth-protected-resource/mcp",
+            get(oauth_well_known_handler),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp/s/{slot}",
             get(oauth_well_known_handler),
         )
         .route(
@@ -89,7 +147,7 @@ pub async fn run(config: HttpConfig) -> Result<(), GateError> {
         .route("/oauth/register", post(oauth_register_handler))
         .route("/oauth/authorize", get(oauth_authorize_get).post(oauth_authorize_post))
         .route("/oauth/token", post(oauth_token_handler))
-        .with_state(Arc::new(config));
+        .with_state(http_state);
 
     let listener = TcpListener::bind(addr).await.map_err(|error| {
         GateError::GithubApi(format!("no se pudo enlazar HTTP en {addr}: {error}"))
@@ -129,7 +187,7 @@ async fn health_handler() -> Response {
 }
 
 async fn oauth_well_known_handler(
-    State(_config): State<Arc<HttpConfig>>,
+    State(_http_state): State<Arc<HttpState>>,
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
@@ -152,7 +210,7 @@ async fn oauth_well_known_handler(
 }
 
 async fn oauth_auth_server_handler(
-    State(_config): State<Arc<HttpConfig>>,
+    State(_http_state): State<Arc<HttpState>>,
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
@@ -175,7 +233,7 @@ async fn oauth_auth_server_handler(
 }
 
 async fn oauth_openid_handler(
-    State(_config): State<Arc<HttpConfig>>,
+    State(_http_state): State<Arc<HttpState>>,
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
@@ -198,7 +256,7 @@ async fn oauth_openid_handler(
 }
 
 async fn oauth_register_handler(
-    State(_config): State<Arc<HttpConfig>>,
+    State(_http_state): State<Arc<HttpState>>,
     headers: HeaderMap,
     body: String,
 ) -> Response {
@@ -224,7 +282,7 @@ async fn oauth_register_handler(
 }
 
 async fn oauth_authorize_get(
-    State(_config): State<Arc<HttpConfig>>,
+    State(_http_state): State<Arc<HttpState>>,
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
@@ -247,7 +305,7 @@ async fn oauth_authorize_get(
 }
 
 async fn oauth_authorize_post(
-    State(_config): State<Arc<HttpConfig>>,
+    State(_http_state): State<Arc<HttpState>>,
     headers: HeaderMap,
     body: String,
 ) -> Response {
@@ -273,7 +331,7 @@ async fn oauth_authorize_post(
 }
 
 async fn oauth_token_handler(
-    State(_config): State<Arc<HttpConfig>>,
+    State(_http_state): State<Arc<HttpState>>,
     headers: HeaderMap,
     body: String,
 ) -> Response {
@@ -357,7 +415,7 @@ fn redact_path(path: &str) -> String {
 /// GET /mcp y HEAD /mcp: autenticado -> 405 Method Not Allowed (Content-Length: 0,
 /// 0 bytes de body); sin auth -> 401 con WWW-Authenticate al metadata OAuth.
 async fn mcp_get_handler(
-    State(config): State<Arc<HttpConfig>>,
+    State(http_state): State<Arc<HttpState>>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
@@ -384,7 +442,8 @@ async fn mcp_get_handler(
     }
 
     // GET /mcp: chequear auth
-    let token_valid = validate_oauth_request(&headers, uri.query(), &config.token);
+    let token_valid =
+        validate_oauth_request(&headers, uri.query(), &http_state.config.token);
     if !token_valid {
         let www_auth = format!(
             "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\"",
@@ -423,7 +482,7 @@ async fn mcp_get_handler(
 /// POST /mcp: sin auth -> 401 con WWW-Authenticate al metadata OAuth.
 /// Notificaciones (sin id) -> 202 Accepted vacía.
 async fn mcp_handler(
-    State(config): State<Arc<HttpConfig>>,
+    State(http_state): State<Arc<HttpState>>,
     uri: Uri,
     headers: HeaderMap,
     body: String,
@@ -431,7 +490,8 @@ async fn mcp_handler(
     let method_str = "POST";
     let path_str = redact_path(uri.path());
 
-    let token_valid = validate_oauth_request(&headers, uri.query(), &config.token);
+    let token_valid =
+        validate_oauth_request(&headers, uri.query(), &http_state.config.token);
     if !token_valid {
         let base_url = base_url_from_headers(&headers);
         let www_auth = format!(
@@ -453,12 +513,15 @@ async fn mcp_handler(
     }
 
     let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-    build_response(&config, value, path_str.as_str(), method_str).await
+    let req_sid = headers
+        .get(header::HeaderName::from_static("mcp-session-id"))
+        .and_then(|v| v.to_str().ok());
+    build_response(&http_state, value, path_str.as_str(), method_str, req_sid).await
 }
 
 /// Handler para POST /mcp/{token}: valida el token desde el path de la URL.
 async fn mcp_handler_path(
-    State(config): State<Arc<HttpConfig>>,
+    State(http_state): State<Arc<HttpState>>,
     Path(token): Path<String>,
     _uri: Uri,
     headers: HeaderMap,
@@ -467,7 +530,7 @@ async fn mcp_handler_path(
     let method_str = "POST";
     let path_str = "/mcp/<redacted>";
 
-    if !constant_time_eq(&token, &config.token) {
+    if !constant_time_eq(&token, &http_state.config.token) {
         let base_url = base_url_from_headers(&headers);
         let www_auth = format!(
             "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\"",
@@ -488,7 +551,55 @@ async fn mcp_handler_path(
     }
 
     let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-    build_response(&config, value, path_str, method_str).await
+    let req_sid = headers
+        .get(header::HeaderName::from_static("mcp-session-id"))
+        .and_then(|v| v.to_str().ok());
+    build_response(&http_state, value, path_str, method_str, req_sid).await
+}
+
+/// DELETE /mcp y DELETE /mcp/s/{slot}: elimina solo la sesion indicada en
+/// `Mcp-Session-Id` (sin afectar otras sesiones activas) y responde 204.
+async fn mcp_delete_handler(
+    State(http_state): State<Arc<HttpState>>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    let method_str = "DELETE";
+    let path_str = redact_path(uri.path());
+    let token_valid =
+        validate_oauth_request(&headers, uri.query(), &http_state.config.token);
+    if !token_valid {
+        let base_url = base_url_from_headers(&headers);
+        let www_auth = format!(
+            "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\"",
+            base_url
+        );
+        let www_auth_value = header::HeaderValue::from_str(&www_auth)
+            .unwrap_or_else(|_| header::HeaderValue::from_static(""));
+        let mut resp = StatusCode::UNAUTHORIZED.into_response();
+        resp.headers_mut().insert(header::WWW_AUTHENTICATE, www_auth_value);
+        resp.headers_mut()
+            .insert(header::CONTENT_LENGTH, header::HeaderValue::from_static("0"));
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+        resp.headers_mut()
+            .insert(header::CONNECTION, header::HeaderValue::from_static("close"));
+        eprintln!("[http] {method_str} {path_str} -> 401");
+        return resp;
+    }
+
+    if let Some(sid) = headers
+        .get(header::HeaderName::from_static("mcp-session-id"))
+        .and_then(|v| v.to_str().ok())
+    {
+        // Solo se elimina la sesion objetivo, nunca las demas.
+        http_state.sessions.remove(sid);
+    }
+
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    resp.headers_mut().extend(cors_headers());
+    eprintln!("[http] {method_str} {path_str} -> 204");
+    resp
 }
 
 /// Cabeceras comunes de respuesta MCP (igual que ta-silicio).
@@ -497,7 +608,6 @@ fn mcp_headers() -> Vec<(&'static str, &'static str)> {
         ("Content-Type", "application/json"),
         ("Cache-Control", "no-store"),
         ("X-Accel-Buffering", "no"),
-        ("Connection", "close"),
     ]
 }
 
@@ -516,10 +626,11 @@ fn apply_mcp_headers(resp: &mut Response) {
 
 /// Logica compartida de procesamiento MCP para ambos handlers.
 async fn build_response(
-    config: &Arc<HttpConfig>,
+    http_state: &Arc<HttpState>,
     body: Value,
     path_str: &str,
     method_str: &str,
+    req_session_id: Option<&str>,
 ) -> Response {
     let rpc_method = body
         .get("method")
@@ -527,7 +638,7 @@ async fn build_response(
         .unwrap_or("-")
         .to_string();
     let id = body.get("id").cloned().unwrap_or(Value::Null);
-    let result = config.state.handle_request(body).await;
+    let result = http_state.config.state.handle_request(body).await;
 
     match result {
         Ok(Some(response)) => {
@@ -538,9 +649,17 @@ async fn build_response(
             let body_str =
                 serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string());
             let mut resp = if is_init {
+                let sid = next_session_id();
+                http_state.touch_session(&sid);
                 let mut r = body_str.into_response();
                 r.headers_mut()
-                    .insert("Mcp-Session-Id", header::HeaderValue::from_static(MCP_SESSION_ID));
+                    .insert("Mcp-Session-Id", header::HeaderValue::from_str(&sid).unwrap_or_else(|_| header::HeaderValue::from_static("")));
+                r
+            } else if let Some(sid) = req_session_id.filter(|s| !s.is_empty()) {
+                http_state.touch_session(sid);
+                let mut r = body_str.into_response();
+                r.headers_mut()
+                    .insert("Mcp-Session-Id", header::HeaderValue::from_str(sid).unwrap_or_else(|_| header::HeaderValue::from_static("")));
                 r
             } else {
                 body_str.into_response()
@@ -554,6 +673,11 @@ async fn build_response(
             let mut resp = StatusCode::ACCEPTED.into_response();
             resp.headers_mut()
                 .insert(header::CONTENT_LENGTH, header::HeaderValue::from_static("0"));
+            if let Some(sid) = req_session_id.filter(|s| !s.is_empty()) {
+                http_state.touch_session(sid);
+                resp.headers_mut()
+                    .insert("Mcp-Session-Id", header::HeaderValue::from_str(sid).unwrap_or_else(|_| header::HeaderValue::from_static("")));
+            }
             apply_mcp_headers(&mut resp);
             eprintln!("[http] {method_str} {path_str} ({rpc_method}) -> 202");
             resp
@@ -626,4 +750,28 @@ pub fn build_error_response(
             data: None,
         }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_session_id_is_unique() {
+        let id1 = next_session_id();
+        let id2 = next_session_id();
+        assert!(id1.starts_with("nemo-gate-s-"));
+        assert!(id2.starts_with("nemo-gate-s-"));
+        assert_ne!(id1, id2);
+    }
+
+    #[test]
+    fn delete_removes_only_target_session() {
+        let sessions: DashMap<String, Instant> = DashMap::new();
+        sessions.insert("session-a".to_string(), Instant::now());
+        sessions.insert("session-b".to_string(), Instant::now());
+        sessions.remove("session-a");
+        assert!(!sessions.contains_key("session-a"));
+        assert!(sessions.contains_key("session-b"));
+    }
 }

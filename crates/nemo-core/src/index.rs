@@ -112,7 +112,7 @@ impl RepoIndex {
             // Omite directorios comunes de build y version control.
             if matches!(
                 path.file_name().and_then(|n| n.to_str()),
-                Some(".git" | "node_modules" | "target" | "dist" | ".astro")
+                Some(".git" | "node_modules" | "target" | "dist" | ".astro" | "_ref_python" | "Cargo.lock")
             ) {
                 continue;
             }
@@ -357,7 +357,7 @@ impl RepoIndex {
         let header_size = core::mem::size_of::<IndexHeader>() as u64;
         let entries_size = (core::mem::size_of::<FileEntry>() as u64) * header.file_count as u64;
 
-        // Valida que los offsets estén dentro del archivo y alineados.
+        // Valida que los offsets esten dentro del archivo y alineados.
         if header.entries_offset < header_size {
             return Err(GateError::PolicyDenied(
                 "entries_offset fuera de limites".to_string(),
@@ -449,23 +449,25 @@ impl RepoIndex {
     }
 
     /// Busca `query` en el contenido de cada archivo indexado usando los
-    /// kernels `nex0`. Devuelve hasta `max_hits.min(100)` resultados,
-    /// deduplicando un hit por linea.
-    pub fn search(&self, query: &str, max_hits: usize) -> Vec<(String, u64, String)> {
+    /// kernels `nex0`. Devuelve `(hits, truncated)` con hasta `max_hits.min(100)`
+    /// resultados deduplicados por linea y `truncated == true` si existe al menos
+    /// una linea coincidente adicional.
+    pub fn search_with_truncation(
+        &self,
+        query: &str,
+        max_hits: usize,
+    ) -> (Vec<(String, u64, String)>, bool) {
         let limit = max_hits.min(MAX_SEARCH_HITS);
         if limit == 0 || query.is_empty() {
-            return Vec::new();
+            return (Vec::new(), false);
         }
 
         let needle = query.as_bytes();
         let mut hits: Vec<(String, u64, String)> = Vec::new();
         let mut seen_lines: HashSet<(usize, usize)> = HashSet::new();
+        let mut truncated = false;
 
-        for entry in &self.entries {
-            if hits.len() >= limit {
-                break;
-            }
-
+        'entries: for entry in &self.entries {
             let path = Self::path_string(&self.paths, entry);
             let data_start = entry.data_off as usize;
             let data_end = data_start.saturating_add(entry.data_len as usize);
@@ -474,15 +476,16 @@ impl RepoIndex {
             }
             let data = &self.arena[data_start..data_end];
 
-            let positions = find_substring_all(data, needle, limit - hits.len());
+            let positions = find_substring_all(data, needle, usize::MAX);
             for pos in positions {
-                if hits.len() >= limit {
-                    break;
-                }
                 let (line, _col) = byte_offset_to_line_col(data, pos);
                 let key = (entry.path_off as usize, line);
                 if seen_lines.contains(&key) {
                     continue;
+                }
+                if hits.len() >= limit {
+                    truncated = true;
+                    break 'entries;
                 }
                 seen_lines.insert(key);
                 let line_text = Self::line_text(data, pos);
@@ -490,7 +493,14 @@ impl RepoIndex {
             }
         }
 
-        hits
+        (hits, truncated)
+    }
+
+    /// Busca `query` en el contenido de cada archivo indexado usando los
+    /// kernels `nex0`. Devuelve hasta `max_hits.min(100)` resultados,
+    /// deduplicando un hit por linea.
+    pub fn search(&self, query: &str, max_hits: usize) -> Vec<(String, u64, String)> {
+        self.search_with_truncation(query, max_hits).0
     }
 
     fn path_string(paths: &[u8], entry: &FileEntry) -> String {
@@ -683,7 +693,7 @@ mod tests {
         assert_eq!(reloaded.file_count(), 2);
         assert_eq!(reloaded.arena_len(), index.arena_len());
 
-        // Busqueda exacta: "fn" aparece en main.rs (2 lineas) y lib.rs (1 linea).
+        // Busqueda exacta: "fn" aparece en main.rs (linea 1) y lib.rs (linea 1).
         let hits = reloaded.search("fn", 100);
         assert!(!hits.is_empty());
         let hit_paths: HashSet<String> = hits.iter().map(|(p, _, _)| p.clone()).collect();
@@ -708,6 +718,46 @@ mod tests {
 
         let result = RepoIndex::load(&index_path);
         assert!(result.is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_with_truncation_en_tope_100_marca_truncated() {
+        let dir = require_ok(std::env::temp_dir().canonicalize()).join("nemo-idx-trunc-105");
+        let _ = fs::remove_dir_all(&dir);
+        require_ok(fs::create_dir_all(&dir));
+
+        let mut body = String::new();
+        for i in 0..105 {
+            body.push_str(&format!("pub fn item_{i}() {{ pub const X: usize = {i}; }}\n"));
+        }
+        require_ok(fs::write(dir.join("many.rs"), body.as_bytes()));
+
+        let index = require_ok(RepoIndex::build(&dir, &make_policy()));
+        let (hits, truncated) = index.search_with_truncation("pub", 100);
+        assert_eq!(hits.len(), 100);
+        assert!(truncated, "105 lineas coincidentes con max_hits=100 debe marcar truncated=true");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_with_truncation_exacto_100_no_trunca() {
+        let dir = require_ok(std::env::temp_dir().canonicalize()).join("nemo-idx-trunc-100");
+        let _ = fs::remove_dir_all(&dir);
+        require_ok(fs::create_dir_all(&dir));
+
+        let mut body = String::new();
+        for i in 0..100 {
+            body.push_str(&format!("pub fn item_{i}() {{ pub const X: usize = {i}; }}\n"));
+        }
+        require_ok(fs::write(dir.join("exact.rs"), body.as_bytes()));
+
+        let index = require_ok(RepoIndex::build(&dir, &make_policy()));
+        let (hits, truncated) = index.search_with_truncation("pub", 100);
+        assert_eq!(hits.len(), 100);
+        assert!(!truncated, "exactamente 100 lineas coincidentes con max_hits=100 no debe truncar");
 
         let _ = fs::remove_dir_all(&dir);
     }

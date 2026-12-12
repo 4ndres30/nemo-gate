@@ -1,0 +1,5 @@
+@state
+focus = Bloque 1, Bloque 2 y parche P2 de truncamiento en repo_search completados y compilados en release
+next = Reiniciar nemo-gate.service para activar el nuevo binario y pasar al siguiente repositorio o commit
+blocked_by = none
+last_verified = clippy 0 warnings, 69/69 tests verde (35 nemo-core, 28 nemo-gate, 6 nex0-kernels), build_silicon release verde
