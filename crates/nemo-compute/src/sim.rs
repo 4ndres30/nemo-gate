@@ -58,6 +58,38 @@ pub struct SimOutput {
     pub backend_used: BackendUsed,
 }
 
+fn validate_sim_params(input: &SimInput) -> ComputeResult<()> {
+    match input.distribution {
+        SimDistribution::Triangular => {
+            let [min, mode, max] = input.triangular;
+            if !min.is_finite() || !mode.is_finite() || !max.is_finite() {
+                return Err(ComputeError::Invalid(
+                    "triangular requiere parámetros finitos (sin NaN/Inf)".to_string(),
+                ));
+            }
+            if min > mode || mode > max {
+                return Err(ComputeError::Invalid(
+                    "triangular requiere min <= mode <= max".to_string(),
+                ));
+            }
+        }
+        SimDistribution::Normal => {
+            let [mean, std_dev] = input.normal;
+            if !mean.is_finite() || !std_dev.is_finite() {
+                return Err(ComputeError::Invalid(
+                    "normal requiere parámetros finitos (sin NaN/Inf)".to_string(),
+                ));
+            }
+            if std_dev < 0.0 {
+                return Err(ComputeError::Invalid(
+                    "normal requiere std_dev >= 0.0".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Función hash determinista SplitMix64 basada en contador `(seed, idx, stream)`.
 /// Garantiza resultados bit-a-bit idénticos independientemente del scheduling paralelo.
 #[inline]
@@ -130,7 +162,7 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[idx]
 }
 
-/// Ejecuta el motor SIM validando NOSHELL, RAM, `iterations > 0` y cancelación cooperativa.
+/// Ejecuta el motor SIM validando NOSHELL, RAM, parámetros finitos, `iterations > 0` y cancelación cooperativa.
 pub fn compute_sim(input: &SimInput, cancel_flag: &CancelFlag) -> ComputeResult<SimOutput> {
     validate_op(ComputeOp::Sim)?;
     if input.iterations == 0 {
@@ -138,6 +170,7 @@ pub fn compute_sim(input: &SimInput, cancel_flag: &CancelFlag) -> ComputeResult<
             "iterations debe ser >= 1".to_string(),
         ));
     }
+    validate_sim_params(input)?;
     let est = input
         .iterations
         .checked_mul(core::mem::size_of::<f64>() as u64)
@@ -288,5 +321,51 @@ mod tests {
             Ok(_) => unreachable!("esperaba E_COMPUTE_TIMEOUT"),
         };
         assert_eq!(err.code(), "E_COMPUTE_TIMEOUT");
+    }
+
+    #[test]
+    fn sim_rejects_non_finite_and_invalid_distribution_params() {
+        let flag = CancelFlag::new();
+        let bad_cases = [
+            SimInput {
+                seed: 1,
+                iterations: 64,
+                bounds: SimBounds::Unbounded,
+                distribution: SimDistribution::Triangular,
+                triangular: [f64::NAN, 1.0, 2.0],
+                normal: [0.0, 1.0],
+            },
+            SimInput {
+                seed: 1,
+                iterations: 64,
+                bounds: SimBounds::Unbounded,
+                distribution: SimDistribution::Triangular,
+                triangular: [10.0, 5.0, 20.0],
+                normal: [0.0, 1.0],
+            },
+            SimInput {
+                seed: 1,
+                iterations: 64,
+                bounds: SimBounds::Unbounded,
+                distribution: SimDistribution::Normal,
+                triangular: [0.0, 0.0, 0.0],
+                normal: [0.0, f64::INFINITY],
+            },
+            SimInput {
+                seed: 1,
+                iterations: 64,
+                bounds: SimBounds::Unbounded,
+                distribution: SimDistribution::Normal,
+                triangular: [0.0, 0.0, 0.0],
+                normal: [0.0, -1.0],
+            },
+        ];
+        for inp in &bad_cases {
+            let err = match compute_sim(inp, &flag) {
+                Err(e) => e,
+                Ok(_) => unreachable!("esperaba E_COMPUTE_INVALID"),
+            };
+            assert_eq!(err.code(), "E_COMPUTE_INVALID");
+        }
     }
 }

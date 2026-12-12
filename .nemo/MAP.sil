@@ -24,7 +24,7 @@ crates/nemo-compute/src/error.rs | errores tipados de computo | ComputeError, Co
 crates/nemo-compute/src/guardrails.rs | limites RAM 128MiB, VRAM, timeout, cancelacion y sanitizacion generica | RAM_LIMIT_BYTES, CancelFlag, TimeoutConfig, check_ram
 crates/nemo-compute/src/binary.rs | SHA-256, conteo lineas, busqueda AVX2, base64 y hex | compute_binary, BinaryInput, BinaryOutput
 crates/nemo-compute/src/exact.rs | aritmetica entera exacta i128 (bps_withholding, sum, percentile) | compute_exact, ExactInput, ExactOutput
-crates/nemo-compute/src/math.rs | estadistica, dot/coseno, matmul tiled y regresion sobre RAYON2 | compute_math, MathInput, MathOutput
+crates/nemo-compute/src/math.rs | estadistica, dot/coseno, matmul tiled paralelo y regresion sobre RAYON2 | compute_math, compute_math_with_cancel, MathInput, MathOutput
 crates/nemo-compute/src/sim.rs | simulador Monte Carlo determinista con semilla y PRNG counter-based | compute_sim, SimInput, SimOutput
 crates/nemo-compute/src/mcp.rs | schemas JSON y despachador MCP de las 4 tools compute_* | compute_tool_schemas, dispatch_compute_tool
 
@@ -42,13 +42,14 @@ crates/nemo-gate/src/mcp/mod.rs | AppState, router JSON-RPC 2.0, cache policy/in
 crates/nemo-gate/src/mcp/schema.rs | envoltorios JSON-RPC 2.0 y normalizador JSON Schema | JsonRpcResponse, JsonRpcError, to_value, normalize_json_schema
 crates/nemo-gate/src/mcp/gates.rs | handlers de politica, auditoria, PR gates, veredicto y merge | tool_repo_status, tool_lock_scope, tool_run_gates, tool_audit_snapshot, tool_diff_symbol, tool_submit_verdict, tool_merge_pr
 crates/nemo-gate/src/mcp/fs_tools.rs | handlers de arbol, lectura, listado, busqueda, sync y MAP.sil | tool_repo_tree, tool_file_read, tool_repos_list, tool_repo_search, tool_repo_sync_diff, tool_read_ai_map
+crates/nemo-gate/src/mcp/host_status.rs | telemetria de solo lectura del host via /sys y /proc sin despertar GPU | host_status_tool_schema, collect_host_status, handle_host_status
 crates/nemo-gate/src/mcp/opencode.rs | puertas locales cargo, dispatch OpenCode, bwrap, cancelacion PGID y auditoria delta | tool_run_local_gate, tool_dispatch_opencode, tool_opencode_job_status, tool_opencode_job_cancel, audit_git_changes
 crates/nemo-gate/src/mcp/tests.rs | bateria de tests unitarios e integrados de handlers MCP | es_bearer_scheme
 
 @edges
 nemo-gate/main -> nemo-gate/http, nemo-gate/mcp/mod, nemo-gate/github
 nemo-gate/http -> nemo-gate/mcp/mod, nemo-gate/oauth
-nemo-gate/mcp/mod -> nemo-gate/mcp/{schema,gates,fs_tools,opencode}, nemo-gate/mcp_tools, nemo-gate/repo_ops, nemo-compute/mcp
+nemo-gate/mcp/mod -> nemo-gate/mcp/{schema,gates,fs_tools,host_status,opencode}, nemo-gate/mcp_tools, nemo-gate/repo_ops, nemo-compute/mcp
 nemo-gate/mcp/{gates,fs_tools,opencode} -> nemo-core/{policy,git_cli,types,index,error}, nemo-gate/github
 nemo-core/index -> nex0-kernels/simd
 nemo-compute/{binary,math,sim} -> nex0-kernels/simd

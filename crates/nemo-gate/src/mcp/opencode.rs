@@ -174,6 +174,8 @@ fn apply_safe_env(cmd: &mut Command, override_home: Option<&str>) {
         "CARGO_TARGET_DIR",
         "RUSTFLAGS",
         "CARGO_BUILD_JOBS",
+        "CARGO_INCREMENTAL",
+        "SCCACHE_CACHE_SIZE",
         "XDG_CACHE_HOME",
     ];
     cmd.env_clear();
@@ -218,6 +220,8 @@ fn build_opencode_command(
         "/dev",
         "--proc",
         "/proc",
+        "--size",
+        "1073741824",
         "--tmpfs",
         "/tmp",
         "--unshare-pid",
@@ -226,12 +230,6 @@ fn build_opencode_command(
         "--die-with-parent",
         "--new-session",
     ]);
-
-    if let Some(parent) = repo_path.parent() {
-        let parent_str = parent.to_string_lossy();
-        b.args(["--tmpfs", parent_str.as_ref()]);
-    }
-    b.args(["--bind", &repo_str, &repo_str]);
 
     if let Ok(real_home) = env::var("HOME") {
         let real_home_path = PathBuf::from(&real_home);
@@ -242,6 +240,10 @@ fn build_opencode_command(
             ".config/opencode",
             ".local/share/opencode",
             ".cargo/registry",
+            ".opencode/bin",
+            ".cargo/bin",
+            ".rustup",
+            ".local/bin",
         ] {
             let src = real_home_path.join(rel);
             if src.is_dir() {
@@ -253,6 +255,12 @@ fn build_opencode_command(
     } else {
         apply_safe_env(&mut b, Some(&eph_str));
     }
+
+    if let Some(parent) = repo_path.parent() {
+        let parent_str = parent.to_string_lossy();
+        b.args(["--tmpfs", parent_str.as_ref()]);
+    }
+    b.args(["--bind", &repo_str, &repo_str]);
 
     b.args(["--chdir", &repo_str, "--", "opencode", "run", prompt]);
     b.current_dir(repo_path)
@@ -284,6 +292,8 @@ fn build_gate_command(
         "/dev",
         "--proc",
         "/proc",
+        "--size",
+        "1073741824",
         "--tmpfs",
         "/tmp",
         "--unshare-pid",

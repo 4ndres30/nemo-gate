@@ -219,7 +219,7 @@ pub fn dispatch_compute_tool(
             let p: ComputeMathParams = serde_json::from_value(arguments).map_err(|e| {
                 ComputeError::Invalid(format!("compute_math params inválidos: {e}"))
             })?;
-            let output = crate::math::compute_math(&p.input)?;
+            let output = crate::math::compute_math_with_cancel(&p.input, cancel_flag)?;
             serde_json::to_value(ComputeMathResult { output })
                 .map_err(|e| ComputeError::Invalid(format!("serialización compute_math: {e}")))
         }
