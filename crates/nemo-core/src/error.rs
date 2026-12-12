@@ -3,10 +3,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Códigos de error máquina del gate `nemo-gate`.
-///
-/// Cada variante lleva un código fijo (`E_*`) usable como clave de
-/// diagnóstico tanto en JSON-RPC como en trazas de auditoría.
+/// Codigos de error maquina del gate `nemo-gate`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
 #[serde(deny_unknown_fields)]
 pub enum GateError {
@@ -26,10 +23,28 @@ pub enum GateError {
     GitExec(String),
     #[error("E_REPO_LOCKED: {0}")]
     RepoLocked(String),
+    #[error("E_COMPUTE: {0}")]
+    Compute(String),
+    #[error("E_CONCURRENCY_CAP: {0}")]
+    ConcurrencyCap(String),
+    #[error("E_STATE_CAS: {0}")]
+    StateCas(String),
+    #[error("OC_BOOT_MISS: {0}")]
+    OcBootMiss(String),
+    #[error("OC_JOB_TIMEOUT: {0}")]
+    OcJobTimeout(String),
+    #[error("GATE_SCOPE_DENY: {0}")]
+    GateScopeDeny(String),
+    #[error("GATE_BUILD_FAIL: {0}")]
+    GateBuildFail(String),
+    #[error("GATE_SEC_BLOCK: {0}")]
+    GateSecBlock(String),
+    #[error("E_INVALID_PARAMS: {0}")]
+    InvalidParams(String),
 }
 
 impl GateError {
-    /// Devuelve el código máquina asociado a esta variante de error.
+    /// Devuelve el codigo maquina asociado a esta variante de error.
     pub fn code(&self) -> &'static str {
         match self {
             GateError::PolicyDenied(_) => "E_POLICY_DENIED",
@@ -40,6 +55,26 @@ impl GateError {
             GateError::GithubApi(_) => "E_GITHUB_API",
             GateError::GitExec(_) => "E_GIT_EXEC",
             GateError::RepoLocked(_) => "E_REPO_LOCKED",
+            GateError::Compute(_) => "E_COMPUTE",
+            GateError::ConcurrencyCap(_) => "E_CONCURRENCY_CAP",
+            GateError::StateCas(_) => "E_STATE_CAS",
+            GateError::OcBootMiss(_) => "OC_BOOT_MISS",
+            GateError::OcJobTimeout(_) => "OC_JOB_TIMEOUT",
+            GateError::GateScopeDeny(_) => "GATE_SCOPE_DENY",
+            GateError::GateBuildFail(_) => "GATE_BUILD_FAIL",
+            GateError::GateSecBlock(_) => "GATE_SEC_BLOCK",
+            GateError::InvalidParams(_) => "E_INVALID_PARAMS",
+        }
+    }
+
+    /// Politica de reintento canonica alineada con ERRORS.sil.
+    pub fn retry_policy(&self) -> &'static str {
+        match self {
+            GateError::ConcurrencyCap(_) => "YES:WAIT15",
+            GateError::StateCas(_) | GateError::OcJobTimeout(_) | GateError::GateBuildFail(_) => {
+                "YES:1"
+            }
+            _ => "NO",
         }
     }
 }
