@@ -337,8 +337,6 @@ auto_merge_limits:
 forbidden_paths:
   - ".env"
   - "**/*.key"
-human_gate_paths: []
-mutually_exclusive_domains: []
 "#;
     let tmp = std::env::temp_dir();
     let path = tmp.join(format!("nemo-globset-{}.yaml", std::process::id()));
