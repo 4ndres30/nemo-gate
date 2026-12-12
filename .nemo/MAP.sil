@@ -2,7 +2,7 @@
 format = ngm/2
 repo = 4ndres30/nemo-gate
 lang = rust
-crates = nemo-core, nemo-gate, nex0-kernels
+crates = nemo-core, nemo-gate, nex0-kernels, nemo-compute
 target_silicon = lto=thin, target-cpu=native
 
 @domains
@@ -10,13 +10,23 @@ target_silicon = lto=thin, target-cpu=native
 crates/nemo-core/src/lib.rs | crate root y re-exports del nucleo | Policy, RepoIndex, GateError, git_cli
 crates/nemo-core/src/error.rs | errores tipados con codigos E_* | GateError, GateError::code
 crates/nemo-core/src/types.rs | tipos de dominio y mascaras de puertas | RepoSlug, PrNumber, Sha40, GateMask, AuditSnapshot, Verdict
-crates/nemo-core/src/policy.rs | motor de politica, allowlist, forbidden, path safety | Policy, resolve_safe_path, check_forbidden, check_domains, check_limits
+crates/nemo-core/src/policy.rs | motor de politica per-repo, read_only, forbidden, path safety | Policy, RepoStatus, check_writable, resolve_safe_path, check_forbidden, check_domains, check_limits
 crates/nemo-core/src/git_cli.rs | wrappers git sin shell, parser porcelain v2 y numstat | local_sync_state, parse_porcelain_v2_paths, parse_numstat, count_untracked_text_lines, resolve_diff_stat
 crates/nemo-core/src/index.rs | indice invertido en memoria con aceleracion SIMD | RepoIndex, RepoIndex::build, RepoIndex::search
 
 # domain: silicon-kernels (primitivas SIMD)
-crates/nex0-kernels/src/lib.rs | crate root de kernels nativos | simd
-crates/nex0-kernels/src/simd.rs | busqueda de subcadenas AVX2/SSE2 con fallback escalar | find_substring_ci, simd_search
+crates/nex0-kernels/src/lib.rs | crate root de kernels nativos | simd, ComputeBackend, should_use_gpu
+crates/nex0-kernels/src/simd.rs | busqueda de subcadenas y algebra AVX2/FMA con fallback escalar | find_substring_all, count_newlines, dot_product_f64, matmul_f64_tiled
+
+# domain: compute-engine (coprocesador determinista AVX2/Rayon2/i128 agnostico de dominio)
+crates/nemo-compute/src/lib.rs | crate root y re-exports del coprocesador | exact, binary, math, sim, mcp, guardrails, error
+crates/nemo-compute/src/error.rs | errores tipados de computo | ComputeError, ComputeError::code
+crates/nemo-compute/src/guardrails.rs | limites RAM 128MiB, VRAM, timeout, cancelacion y sanitizacion generica | RAM_LIMIT_BYTES, CancelFlag, TimeoutConfig, check_ram
+crates/nemo-compute/src/binary.rs | SHA-256, conteo lineas, busqueda AVX2, base64 y hex | compute_binary, BinaryInput, BinaryOutput
+crates/nemo-compute/src/exact.rs | aritmetica entera exacta i128 (bps_withholding, sum, percentile) | compute_exact, ExactInput, ExactOutput
+crates/nemo-compute/src/math.rs | estadistica, dot/coseno, matmul tiled y regresion sobre RAYON2 | compute_math, MathInput, MathOutput
+crates/nemo-compute/src/sim.rs | simulador Monte Carlo determinista con semilla y PRNG counter-based | compute_sim, SimInput, SimOutput
+crates/nemo-compute/src/mcp.rs | schemas JSON y despachador MCP de las 4 tools compute_* | compute_tool_schemas, dispatch_compute_tool
 
 # domain: mcp-gateway (transporte HTTP/stdio, OAuth, GitHub, repo ops)
 crates/nemo-gate/src/lib.rs | crate root de nemo-gate | github, http, mcp, mcp_tools, oauth, repo_ops
@@ -24,7 +34,7 @@ crates/nemo-gate/src/main.rs | entrypoint CLI/daemon (stdio y HTTP :8788) | main
 crates/nemo-gate/src/http.rs | servidor Axum HTTP/SSE, auth Bearer/OAuth y CORS | build_router, mcp_post, health
 crates/nemo-gate/src/oauth.rs | flujo OAuth 2.1 + PKCE para clientes MCP remotos | OAuthState, authorize, token
 crates/nemo-gate/src/github.rs | cliente HTTP/2 GitHub (PRs, checks, tree, search, merge) | GitHubClient, inspect_pr, ci_is_green, post_review, merge_pr
-crates/nemo-gate/src/mcp_tools.rs | contratos tipados y JSON Schemas de las 18 tools MCP | all_tool_schemas, parse_verdict
+crates/nemo-gate/src/mcp_tools.rs | contratos tipados y JSON Schemas de tools MCP | all_tool_schemas, parse_verdict
 crates/nemo-gate/src/repo_ops.rs | operaciones de escritura controlada y alta de repos | create_repo, file_write
 
 # domain: mcp-handlers (modulo mcp/ descompuesto por dominio semantico)
@@ -32,21 +42,22 @@ crates/nemo-gate/src/mcp/mod.rs | AppState, router JSON-RPC 2.0, cache policy/in
 crates/nemo-gate/src/mcp/schema.rs | envoltorios JSON-RPC 2.0 y normalizador JSON Schema | JsonRpcResponse, JsonRpcError, to_value, normalize_json_schema
 crates/nemo-gate/src/mcp/gates.rs | handlers de politica, auditoria, PR gates, veredicto y merge | tool_repo_status, tool_lock_scope, tool_run_gates, tool_audit_snapshot, tool_diff_symbol, tool_submit_verdict, tool_merge_pr
 crates/nemo-gate/src/mcp/fs_tools.rs | handlers de arbol, lectura, listado, busqueda, sync y MAP.sil | tool_repo_tree, tool_file_read, tool_repos_list, tool_repo_search, tool_repo_sync_diff, tool_read_ai_map
-crates/nemo-gate/src/mcp/opencode.rs | puertas locales cargo, dispatch OpenCode y auditoria delta FNV-1a | tool_run_local_gate, tool_dispatch_opencode, tool_opencode_job_status, audit_git_changes
+crates/nemo-gate/src/mcp/opencode.rs | puertas locales cargo, dispatch OpenCode, bwrap, cancelacion PGID y auditoria delta | tool_run_local_gate, tool_dispatch_opencode, tool_opencode_job_status, tool_opencode_job_cancel, audit_git_changes
 crates/nemo-gate/src/mcp/tests.rs | bateria de tests unitarios e integrados de handlers MCP | es_bearer_scheme
 
 @edges
 nemo-gate/main -> nemo-gate/http, nemo-gate/mcp/mod, nemo-gate/github
 nemo-gate/http -> nemo-gate/mcp/mod, nemo-gate/oauth
-nemo-gate/mcp/mod -> nemo-gate/mcp/{schema,gates,fs_tools,opencode}, nemo-gate/mcp_tools, nemo-gate/repo_ops
+nemo-gate/mcp/mod -> nemo-gate/mcp/{schema,gates,fs_tools,opencode}, nemo-gate/mcp_tools, nemo-gate/repo_ops, nemo-compute/mcp
 nemo-gate/mcp/{gates,fs_tools,opencode} -> nemo-core/{policy,git_cli,types,index,error}, nemo-gate/github
 nemo-core/index -> nex0-kernels/simd
+nemo-compute/{binary,math,sim} -> nex0-kernels/simd
 
 @invariants
 - #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)] en todo el workspace
 - no_shell=true: prohibido Command::new("sh"|"bash") en codigo de produccion
 - stdout_clean=true: cero logs en stdout en modo stdio; NDJSON puro
-- forbid: .env, .env.*, .github/workflows/**, **/*.pem, **/*.key, cero Python
+- forbid: .env, .env.*, .github/workflows/**, **/*.pem, **/*.key, .git/hooks/**, .git/config, cero Python
 - 1:1 coverage: todo .rs bajo crates/*/src debe existir en @domains (verificado por scripts/gate.sh)
 
 @entrypoints
