@@ -1,8 +1,6 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! Stub de la librería de kernels `nex0`.
-//! Preparada para Fase 3: backend de cómputo configurable mediante
-//! las features `cpu-avx2` (defecto) y `gpu`.
+//! Libreria de kernels `nex0-kernels` (CPU AVX2+FMA y contrato GPU CUDA sm_75).
 
 /// Backend de cómputo disponible para los kernels nex0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -12,23 +10,32 @@ pub enum ComputeBackend {
     GpuCuda,
 }
 
+impl ComputeBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CpuAvx2 => "cpu_avx2",
+            Self::GpuCuda => "gpu_cuda",
+        }
+    }
+}
+
 /// Contexto de ejecución de un kernel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct KernelContext {
     pub backend: ComputeBackend,
 }
 
-/// Módulo de kernels SIMD (AVX2 con respaldo escalar).
+/// Módulo de kernels SIMD (AVX2+FMA con respaldo escalar).
 pub mod simd;
 
 pub use simd::{
-    byte_offset_to_line_col, count_newlines, find_substring_all,
-    GPU_MIN_BYTES, GPU_MIN_PATTERNS, should_use_gpu,
+    byte_offset_to_line_col, count_newlines, dot_product_f64, find_substring_all, l2_norm_sq_f64,
+    matmul_f64_tiled, should_use_gpu, GPU_MIN_BYTES, GPU_MIN_PATTERNS, VRAM_LIMIT_BYTES,
 };
 
-/// Comprueba que el módulo de kernels está listo para construir (Fase 1 stub).
+/// Comprueba que el módulo de kernels está listo para construir.
 pub fn kernel_ready() -> &'static str {
-    "nex0-kernels: phase-1 stub ready (backend: CpuAvx2)"
+    "nex0-kernels: avx2+fma ready (backend: CpuAvx2)"
 }
 
 #[cfg(test)]
@@ -38,6 +45,8 @@ mod tests {
     #[test]
     fn default_backend_is_cpu_avx2() {
         assert_eq!(KernelContext::default().backend, ComputeBackend::CpuAvx2);
+        assert_eq!(ComputeBackend::CpuAvx2.as_str(), "cpu_avx2");
+        assert_eq!(ComputeBackend::GpuCuda.as_str(), "gpu_cuda");
     }
 
     #[test]

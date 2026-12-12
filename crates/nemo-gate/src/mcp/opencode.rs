@@ -1,28 +1,33 @@
 //! Ejecucion de puertas locales (`cargo`), despacho auditado de OpenCode
-//! (sincrono y asincrono) y auditoria delta FNV-1a sobre cambios del working tree.
+//! (sincrono y asincrono), sandbox `bwrap` fail-closed, CAS `.nemo/STATE.sil`
+//! y auditoria delta FNV-1a sobre cambios del working tree.
 
-use super::{from_value, normalize_slug, to_value, truncate_tail_utf8, AppState};
+use super::{from_value, normalize_slug, to_value, AppState, RunningJobHandle};
 use crate::mcp_tools::{
+    CtxCheckpointParams, CtxCheckpointResult, CtxResumeParams, CtxResumeResult,
     DispatchOpencodeParams, DispatchOpencodeResult, OpencodeJobCancelParams,
     OpencodeJobCancelResult, OpencodeJobStatusParams, OpencodeJobStatusResult, RunLocalGateParams,
     RunLocalGateResult,
 };
+use dashmap::mapref::entry::Entry;
+use dashmap::DashMap;
 use nemo_core::error::GateError;
 use nemo_core::git_cli;
 use nemo_core::policy::Policy;
 use nemo_core::types::RepoSlug;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use tokio::sync::{oneshot, Mutex, OwnedMutexGuard, OwnedSemaphorePermit};
 use tokio::time::sleep;
-use std::time::Duration;
 
 /// Secuencia global para generar `job_id` unicos de trabajos opencode asincronos.
 static JOB_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -32,6 +37,98 @@ const MAX_JOBS: usize = 50;
 
 /// Tamano maximo de stdout/stderr retenido por trabajo opencode (64 KiB).
 const OPENCODE_MAX_TAIL_BYTES: usize = 64 * 1024;
+
+/// Tamano maximo de stdout/stderr retenido por puerta local (16 KiB).
+const LOCAL_GATE_MAX_TAIL_BYTES: usize = 16 * 1024;
+
+const SIGTERM: i32 = 15;
+const SIGKILL: i32 = 9;
+
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+/// Envia una senal POSIX al grupo de procesos `-pgid` cuando `pgid > 0`.
+pub(super) fn send_pgid_signal(pgid: i32, sig: i32) {
+    if pgid > 0 {
+        // SAFETY: `kill(-pgid, sig)` es una llamada POSIX estandar sobre el PGID
+        // creado con `process_group(0)` por este proceso.
+        unsafe {
+            let _ = kill(-pgid, sig);
+        }
+    }
+}
+
+/// Buffer circular acotado a `max_bytes` para capturar la cola de stdout/stderr
+/// sin crecimiento ilimitado de RAM.
+struct RingBuffer {
+    buf: VecDeque<u8>,
+    max_bytes: usize,
+    truncated: bool,
+}
+
+impl RingBuffer {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            buf: VecDeque::with_capacity(max_bytes.min(64 * 1024)),
+            max_bytes,
+            truncated: false,
+        }
+    }
+
+    fn push_slice(&mut self, chunk: &[u8]) {
+        if self.max_bytes == 0 || chunk.is_empty() {
+            return;
+        }
+        if chunk.len() >= self.max_bytes {
+            self.buf.clear();
+            let start = chunk.len() - self.max_bytes;
+            self.buf.extend(&chunk[start..]);
+            self.truncated = true;
+            return;
+        }
+        let excess = (self.buf.len() + chunk.len()).saturating_sub(self.max_bytes);
+        if excess > 0 {
+            self.buf.drain(..excess);
+            self.truncated = true;
+        }
+        self.buf.extend(chunk);
+    }
+
+    fn into_utf8_lossy(mut self) -> (String, bool) {
+        let slice = self.buf.make_contiguous();
+        (String::from_utf8_lossy(slice).to_string(), self.truncated)
+    }
+}
+
+/// Guardia RAII que garantiza la liberacion de lock de repo, mapa de activos,
+/// mapa de hijos, directorio efimero `$HOME`, cache de indice y semaforo global.
+struct ActiveJobGuard {
+    slug_key: String,
+    job_id: String,
+    active_map: Arc<DashMap<String, String>>,
+    children_map: Arc<DashMap<String, Arc<Mutex<Option<RunningJobHandle>>>>>,
+    index_cache: Arc<DashMap<String, super::CachedIndex>>,
+    ephemeral_home: Option<PathBuf>,
+    _repo_guard: OwnedMutexGuard<()>,
+    _sem_permit: OwnedSemaphorePermit,
+}
+
+impl Drop for ActiveJobGuard {
+    fn drop(&mut self) {
+        if let Some(current) = self.active_map.get(&self.slug_key) {
+            if current.value() == &self.job_id {
+                drop(current);
+                self.active_map.remove(&self.slug_key);
+            }
+        }
+        self.children_map.remove(&self.job_id);
+        self.index_cache.remove(&self.slug_key);
+        if let Some(ref dir) = self.ephemeral_home {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
 
 /// Ruta del fichero JSONL de auditoria de rollback.
 fn audit_log_path() -> PathBuf {
@@ -61,154 +158,280 @@ fn bwrap_available() -> bool {
     Path::new("/usr/bin/bwrap").exists()
 }
 
-/// Directorios de config/cache de opencode/cargo que existen y se montan en el sandbox.
-fn config_bind_dirs() -> Vec<PathBuf> {
-    let home = match env::var("HOME") {
-        Ok(h) => h,
-        Err(_) => return Vec::new(),
-    };
-    let home_path = PathBuf::from(&home);
-    let candidates = [
-        home_path.join(".config/opencode"),
-        home_path.join(".local/share/opencode"),
-        home_path.join(".local/state/opencode"),
-        home_path.join(".cache"),
-        home_path.join(".cargo"),
+/// Aplica `env_clear()` y reinyecta solo variables seguras de entorno de desarrollo
+/// (jamas `NEMO_GATE_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, `GIT_TOKEN` ni `AWS_*`).
+fn apply_safe_env(cmd: &mut Command, override_home: Option<&str>) {
+    const SAFE_VARS: &[&str] = &[
+        "PATH",
+        "USER",
+        "LANG",
+        "LC_ALL",
+        "TERM",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "RUSTC_WRAPPER",
+        "SCCACHE_DIR",
+        "CARGO_TARGET_DIR",
+        "RUSTFLAGS",
+        "CARGO_BUILD_JOBS",
+        "XDG_CACHE_HOME",
     ];
-    candidates
-        .into_iter()
-        .filter(|d| d.is_dir())
-        .collect()
+    cmd.env_clear();
+    for key in SAFE_VARS {
+        if let Ok(val) = env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+    if let Some(home) = override_home {
+        cmd.env("HOME", home);
+    } else if let Ok(home) = env::var("HOME") {
+        cmd.env("HOME", home);
+    }
 }
 
-/// Construye el `Command` para lanzar opencode, envuelto en bwrap cuando esta disponible.
+/// Construye el `Command` para lanzar `opencode` dentro de `bwrap` en modo fail-closed.
 ///
-/// Sandbox: `--ro-bind / /`, `--dev /dev`, `--proc /proc`, `--tmpfs /tmp`,
-/// `--bind <repo> <repo>`, `--bind` a directorios de config/cache necesarios,
-/// `--die-with-parent`, `--new-session` y `--tmpfs /etc/ta-suite`. No se heredan
-/// variables de entorno sensibles.
-fn build_opencode_command(repo_path: &Path, prompt: &str) -> Command {
-    let mut cmd = if bwrap_available() {
-        let mut b = Command::new("/usr/bin/bwrap");
-        b.args([
-            "--ro-bind", "/", "/",
-            "--dev", "/dev",
-            "--proc", "/proc",
-            "--tmpfs", "/tmp",
-            "--die-with-parent",
-            "--new-session",
-            "--tmpfs", "/etc/ta-suite",
-        ]);
-        let repo_str = repo_path.to_string_lossy();
-        b.args(["--bind", repo_str.as_ref(), repo_str.as_ref()]);
-        for d in config_bind_dirs() {
-            let d_str = d.to_string_lossy();
-            b.args(["--bind", d_str.as_ref(), d_str.as_ref()]);
+/// Aislamiento:
+/// - `--unshare-pid --unshare-ipc --unshare-uts --die-with-parent --new-session`
+/// - `--tmpfs <workspace_root>` + `--bind <repo_path> <repo_path>` (oculta repos hermanos)
+/// - `$HOME` efimero por job con `.config/opencode`, `.local/share/opencode` y `.cargo/registry` RO
+/// - `env_clear()` con allowlist estricta y `process_group(0)` para cancelacion por PGID.
+fn build_opencode_command(
+    repo_path: &Path,
+    ephemeral_home: &Path,
+    prompt: &str,
+) -> Result<Command, GateError> {
+    if !bwrap_available() {
+        return Err(GateError::PolicyDenied(
+            "bwrap no disponible en /usr/bin/bwrap (sandbox fail-closed)".to_string(),
+        ));
+    }
+    let repo_str = repo_path.to_string_lossy().to_string();
+    let eph_str = ephemeral_home.to_string_lossy().to_string();
+
+    let mut b = Command::new("/usr/bin/bwrap");
+    b.args([
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--tmpfs",
+        "/tmp",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--die-with-parent",
+        "--new-session",
+    ]);
+
+    if let Some(parent) = repo_path.parent() {
+        let parent_str = parent.to_string_lossy();
+        b.args(["--tmpfs", parent_str.as_ref()]);
+    }
+    b.args(["--bind", &repo_str, &repo_str]);
+
+    if let Ok(real_home) = env::var("HOME") {
+        let real_home_path = PathBuf::from(&real_home);
+        // Monta HOME efimero RW sobre real_home para aislar estado/credenciales.
+        b.args(["--bind", &eph_str, &real_home]);
+        // Monta configuracion/registro necesarios en solo lectura.
+        for rel in [
+            ".config/opencode",
+            ".local/share/opencode",
+            ".cargo/registry",
+        ] {
+            let src = real_home_path.join(rel);
+            if src.is_dir() {
+                let s = src.to_string_lossy().to_string();
+                b.args(["--ro-bind", &s, &s]);
+            }
         }
-        b.env_remove("NEMO_GATE_TOKEN");
-        b.env_remove("GITHUB_TOKEN");
-        b.env_remove("GH_TOKEN");
-        b.env_remove("GIT_TOKEN");
-        b.env_remove("AWS_ACCESS_KEY_ID");
-        b.env_remove("AWS_SECRET_ACCESS_KEY");
-        b.args(["--", "opencode", "run", prompt]);
-        b
+        apply_safe_env(&mut b, Some(&real_home));
     } else {
-        let mut b = Command::new("opencode");
-        b.args(["run", prompt]);
-        b
-    };
-    cmd.stdin(Stdio::null())
+        apply_safe_env(&mut b, Some(&eph_str));
+    }
+
+    b.args(["--chdir", &repo_str, "--", "opencode", "run", prompt]);
+    b.current_dir(repo_path)
+        .process_group(0)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    cmd
+    Ok(b)
 }
 
-/// Valida un argv de gates.yaml: rechaza shells y `-c` para evitar ejecucion
-/// de comando arbitrario a través de `sh -c`.
+/// Construye el `Command` para ejecutar una puerta local dentro de `bwrap` fail-closed.
+fn build_gate_command(
+    repo_path: &Path,
+    cmd_binary: &str,
+    cmd_args: &[String],
+) -> Result<Command, GateError> {
+    if !bwrap_available() {
+        return Err(GateError::PolicyDenied(
+            "bwrap no disponible en /usr/bin/bwrap (sandbox fail-closed)".to_string(),
+        ));
+    }
+    let repo_str = repo_path.to_string_lossy().to_string();
+    let mut b = Command::new("/usr/bin/bwrap");
+    b.args([
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--tmpfs",
+        "/tmp",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--die-with-parent",
+        "--new-session",
+    ]);
+
+    if let Some(parent) = repo_path.parent() {
+        let parent_str = parent.to_string_lossy();
+        b.args(["--tmpfs", parent_str.as_ref()]);
+    }
+    b.args(["--bind", &repo_str, &repo_str]);
+
+    if let Ok(home) = env::var("HOME") {
+        let home_path = PathBuf::from(&home);
+        for rel in [".cargo", ".cache/sccache"] {
+            let dir = home_path.join(rel);
+            if dir.is_dir() {
+                let s = dir.to_string_lossy().to_string();
+                b.args(["--bind", &s, &s]);
+            }
+        }
+    }
+    if let Ok(sccache_dir) = env::var("SCCACHE_DIR") {
+        if Path::new(&sccache_dir).is_dir() {
+            b.args(["--bind", &sccache_dir, &sccache_dir]);
+        }
+    }
+
+    b.args(["--chdir", &repo_str, "--", cmd_binary]);
+    b.args(cmd_args);
+    apply_safe_env(&mut b, None);
+    b.current_dir(repo_path)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(b)
+}
+
+/// Valida un argv de `.nemo/gates.yaml` contra una allowlist estricta de binarios.
+/// Rechaza shells, `-c`, traversal `..` y cualquier binario fuera de la lista.
 fn validate_argv(argv: &[String]) -> Result<(), GateError> {
     if argv.is_empty() {
         return Err(GateError::PolicyDenied(
             "comando vacio en gates.yaml".to_string(),
         ));
     }
-    let cmd = Path::new(&argv[0])
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("");
-    if matches!(cmd, "sh" | "bash" | "dash" | "zsh" | "ksh") {
+    let bin = argv[0].as_str();
+    if bin.contains("..") {
         return Err(GateError::PolicyDenied(format!(
-            "shell no permitida como comando: {cmd}"
+            "ruta de binario prohibida: {bin}"
+        )));
+    }
+    let allowed = matches!(
+        bin,
+        "cargo" | "rustc" | "rustfmt" | "cargo-nextest" | "./scripts/gate.sh"
+    );
+    if !allowed {
+        return Err(GateError::PolicyDenied(format!(
+            "binario no permitido en gates.yaml: {bin} (allowlist: cargo, rustc, rustfmt, cargo-nextest, ./scripts/gate.sh)"
         )));
     }
     if argv.iter().any(|a| a.as_str() == "-c") {
         return Err(GateError::PolicyDenied(
-            "argumento -c prohibido (evita sh -c arbitrario)".to_string(),
+            "argumento -c prohibido".to_string(),
         ));
     }
     Ok(())
 }
 
-/// Audita el working tree tras un job opencode y revierte si toco un
-/// forbidden_path o si `auto_rollback` esta activo y el gate fallo.
-/// Escribe una linea JSONL en el fichero de auditoria cuando se revierte.
-async fn audit_and_rollback(
-    repo_root: &str,
-    policy: &Policy,
-    base_head: &str,
-    ok: bool,
-    auto_rollback: bool,
-    job_id: Option<&str>,
-) -> Result<(), GateError> {
-    let output = tokio::process::Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(repo_root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .await
-        .map_err(|error| GateError::GitExec(format!("no se pudo ejecutar git status: {error}")))?;
-    if !output.status.success() {
-        return Ok(());
+/// Extrae la primera linea relevante de error en stdout/stderr (capada a 160 chars).
+fn extract_first_err_line(stdout: &str, stderr: &str) -> Option<String> {
+    for src in [stderr, stdout] {
+        for line in src.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.contains("error[")
+                || trimmed.starts_with("error:")
+                || trimmed.contains("FAILED")
+                || trimmed.contains("E_")
+            {
+                let clipped: String = trimmed.chars().take(160).collect();
+                return Some(clipped);
+            }
+        }
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut touched_forbidden: Vec<String> = Vec::new();
-    for line in stdout.lines() {
-        let line = line.trim_end();
-        if line.is_empty() {
+    None
+}
+
+/// Formatea la linea compacta `sil/1` para telemetria M2M.
+fn format_wire_sil(
+    repo: &str,
+    ok: bool,
+    exit_code: Option<i32>,
+    files: &[String],
+    first_err: Option<&str>,
+) -> String {
+    let ec = exit_code.map_or_else(|| "none".to_string(), |c| c.to_string());
+    let err = first_err.unwrap_or("none").replace('|', "/");
+    format!(
+        "@op=oc|repo={repo}|ok={ok}|ec={ec}|files={}|err={err}",
+        files.len()
+    )
+}
+
+/// Genera un resumen de 3 lineas de `.nemo/STATE.sil` para inyeccion en `dispatch_opencode`.
+fn summarize_state_3lines(state_hash: &str, content: &str) -> String {
+    let mut lines: Vec<String> = Vec::with_capacity(3);
+    lines.push(format!("@state_hash={state_hash}"));
+    for raw in content.lines() {
+        let t = raw.trim();
+        if t.is_empty() || t.starts_with('#') {
             continue;
         }
-        let mut ruta = line.get(3..).unwrap_or(line).trim();
-        ruta = ruta.split(" -> ").last().unwrap_or(ruta).trim();
-        ruta = ruta.strip_prefix("./").unwrap_or(ruta);
-        if policy.forbidden.is_match(ruta) {
-            touched_forbidden.push(ruta.to_string());
+        if t.starts_with("@phase")
+            || t.starts_with("@status")
+            || t.starts_with("@next")
+            || t.starts_with("phase")
+            || t.starts_with("next")
+        {
+            lines.push(t.chars().take(120).collect());
+            if lines.len() == 3 {
+                break;
+            }
         }
     }
-    let must_rollback = !touched_forbidden.is_empty() || (auto_rollback && !ok);
-    if must_rollback {
-        let _ = git_cli::git_reset_hard(Path::new(repo_root));
-        let _ = git_cli::git_clean_fd(Path::new(repo_root));
-        let record = serde_json::json!({
-            "event": "opencode_rollback",
-            "job_id": job_id,
-            "repo": repo_root,
-            "base_head": base_head,
-            "rolled_back": true,
-            "ok": ok,
-            "auto_rollback": auto_rollback,
-            "touched_forbidden": touched_forbidden,
-        });
-        append_audit_line(&record);
+    while lines.len() < 3 {
+        lines.push("@note=none".to_string());
     }
-    Ok(())
+    lines.join("\n")
+}
+
+/// Resultado de auditoria delta tras ejecutar OpenCode.
+struct DeltaAuditOutcome {
+    files_touched: Vec<String>,
+    violation: Option<GateError>,
+    rolled_back: bool,
 }
 
 impl AppState {
     pub(super) async fn tool_run_local_gate(&self, params: Value) -> Result<Value, GateError> {
         let p: RunLocalGateParams = from_value(params).map_err(|error| {
-            GateError::GithubApi(format!("parametros run_local_gate invalidos: {error}"))
+            GateError::InvalidParams(format!("parametros run_local_gate invalidos: {error}"))
         })?;
         let slug_str = normalize_slug(&p.repo);
         let slug = RepoSlug::new(&slug_str).map_err(|error| {
@@ -229,7 +452,11 @@ impl AppState {
                 match p.gate.as_str() {
                     "check" => (
                         "cargo".to_string(),
-                        vec!["check".to_string(), "--workspace".to_string(), "--all-targets".to_string()],
+                        vec![
+                            "check".to_string(),
+                            "--workspace".to_string(),
+                            "--all-targets".to_string(),
+                        ],
                     ),
                     "clippy" => (
                         "cargo".to_string(),
@@ -246,9 +473,10 @@ impl AppState {
                         "cargo".to_string(),
                         vec!["test".to_string(), "--workspace".to_string()],
                     ),
-                    "build_silicon" => {
-                        ("cargo".to_string(), vec!["build".to_string(), "--release".to_string()])
-                    }
+                    "build_silicon" => (
+                        "cargo".to_string(),
+                        vec!["build".to_string(), "--release".to_string()],
+                    ),
                     other => {
                         return Err(GateError::PolicyDenied(format!(
                             "gate no permitida: {other} (use check, clippy, test o build_silicon, o definala en .nemo/gates.yaml)"
@@ -258,131 +486,131 @@ impl AppState {
             };
 
         const TIMEOUT_SECS: u64 = 180;
-        const MAX_TAIL_BYTES: usize = 16 * 1024;
 
         let repo_lock = self.repo_lock(slug.as_str());
         let _repo_guard = repo_lock.lock().await;
 
-        let output = tokio::time::timeout(std::time::Duration::from_secs(TIMEOUT_SECS), async {
-            tokio::process::Command::new(&cmd_binary)
-                .args(&cmd_args)
-                .current_dir(repo_root)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .output()
-                .await
-        })
-        .await
-        .map_err(|_| {
-            GateError::PolicyDenied(format!(
-                "{} {} excedio el timeout de {TIMEOUT_SECS} s",
-                cmd_binary,
-                cmd_args.join(" ")
-            ))
-        })?
-        .map_err(|error| {
-            GateError::GithubApi(format!(
+        let mut cmd = build_gate_command(Path::new(repo_root), &cmd_binary, &cmd_args)?;
+        let child = cmd.kill_on_drop(true).spawn().map_err(|error| {
+            GateError::GateBuildFail(format!(
                 "no se pudo ejecutar {} {}: {error}",
                 cmd_binary,
                 cmd_args.join(" ")
             ))
         })?;
 
-        let stdout = truncate_tail_utf8(&output.stdout, MAX_TAIL_BYTES);
-        let stderr = truncate_tail_utf8(&output.stderr, MAX_TAIL_BYTES);
-        let truncated = output.stdout.len() > MAX_TAIL_BYTES || output.stderr.len() > MAX_TAIL_BYTES;
+        let (_cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        let (ok, exit_code, stdout, stderr, truncated, _effective) =
+            Self::run_child_bounded(child, TIMEOUT_SECS, LOCAL_GATE_MAX_TAIL_BYTES, cancel_rx)
+                .await?;
 
         to_value(RunLocalGateResult {
             repo: p.repo,
             gate: p.gate,
-            ok: output.status.success(),
-            exit_code: output.status.code(),
+            ok,
+            exit_code,
             stdout,
             stderr,
             truncated,
         })
     }
 
-    /// Ejecuta un proceso opencode ya spawnado con timeout, leyendo stdout y
-    /// stderr por pipes separados para no perder salida parcial ante timeout.
-    async fn run_opencode_child(
+    /// Ejecuta un proceso hijo ya spawnado con timeout, cancelacion cooperativa via
+    /// `oneshot` y captura acotada por `RingBuffer` de 64 KiB sin perder salida parcial.
+    async fn run_child_bounded(
         mut child: tokio::process::Child,
         timeout_secs: u64,
         max_tail_bytes: usize,
+        mut cancel_rx: oneshot::Receiver<()>,
     ) -> Result<(bool, Option<i32>, String, String, bool, u64), GateError> {
+        let pgid = child.id().and_then(|p| i32::try_from(p).ok()).unwrap_or(0);
         let mut stdout = child.stdout.take().ok_or_else(|| {
-            GateError::GithubApi("no se pudo obtener stdout de opencode".to_string())
+            GateError::OcBootMiss("no se pudo obtener stdout del subproceso".to_string())
         })?;
         let mut stderr = child.stderr.take().ok_or_else(|| {
-            GateError::GithubApi("no se pudo obtener stderr de opencode".to_string())
+            GateError::OcBootMiss("no se pudo obtener stderr del subproceso".to_string())
         })?;
 
         let stdout_read = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = stdout.read_to_end(&mut buf).await;
-            buf
+            let mut rb = RingBuffer::new(max_tail_bytes);
+            let mut chunk = [0u8; 4096];
+            loop {
+                match stdout.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => rb.push_slice(&chunk[..n]),
+                }
+            }
+            rb.into_utf8_lossy()
         });
         let stderr_read = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = stderr.read_to_end(&mut buf).await;
-            buf
+            let mut rb = RingBuffer::new(max_tail_bytes);
+            let mut chunk = [0u8; 4096];
+            loop {
+                match stderr.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => rb.push_slice(&chunk[..n]),
+                }
+            }
+            rb.into_utf8_lossy()
         });
 
-        let wait_result =
-            tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), child.wait()).await;
+        let outcome = tokio::select! {
+            wait_res = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()) => {
+                match wait_res {
+                    Ok(Ok(status)) => Ok(Some(status)),
+                    Ok(Err(error)) => Err(GateError::OcBootMiss(format!("error esperando subproceso: {error}"))),
+                    Err(_elapsed) => {
+                        send_pgid_signal(pgid, SIGTERM);
+                        if tokio::time::timeout(Duration::from_secs(2), child.wait()).await.is_err() {
+                            send_pgid_signal(pgid, SIGKILL);
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                        }
+                        Ok(None)
+                    }
+                }
+            }
+            _ = &mut cancel_rx => {
+                send_pgid_signal(pgid, SIGTERM);
+                if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_err() {
+                    send_pgid_signal(pgid, SIGKILL);
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                }
+                Ok(None)
+            }
+        }?;
 
-        match wait_result {
-            Ok(Ok(status)) => {
-                let stdout_buf = stdout_read.await.map_err(|error| {
-                    GateError::GithubApi(format!("hilo de lectura stdout fallo: {error}"))
-                })?;
-                let stderr_buf = stderr_read.await.map_err(|error| {
-                    GateError::GithubApi(format!("hilo de lectura stderr fallo: {error}"))
-                })?;
-                let stdout = truncate_tail_utf8(&stdout_buf, max_tail_bytes);
-                let stderr = truncate_tail_utf8(&stderr_buf, max_tail_bytes);
-                let truncated =
-                    stdout_buf.len() > max_tail_bytes || stderr_buf.len() > max_tail_bytes;
-                Ok((
-                    status.success(),
-                    status.code(),
-                    stdout,
-                    stderr,
-                    truncated,
-                    timeout_secs,
-                ))
-            }
-            Ok(Err(error)) => Err(GateError::GithubApi(format!(
-                "no se pudo esperar opencode: {error}"
-            ))),
-            Err(_timeout) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                let stdout_buf =
-                    tokio::time::timeout(std::time::Duration::from_millis(200), stdout_read)
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok())
-                        .unwrap_or_default();
-                let stderr_buf =
-                    tokio::time::timeout(std::time::Duration::from_millis(200), stderr_read)
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok())
-                        .unwrap_or_default();
-                let stdout = truncate_tail_utf8(&stdout_buf, max_tail_bytes);
-                let stderr = truncate_tail_utf8(&stderr_buf, max_tail_bytes);
-                let truncated =
-                    stdout_buf.len() > max_tail_bytes || stderr_buf.len() > max_tail_bytes;
-                Ok((false, None, stdout, stderr, truncated, timeout_secs))
-            }
+        let (stdout_str, stdout_trunc) =
+            tokio::time::timeout(Duration::from_millis(250), stdout_read)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default();
+        let (stderr_str, stderr_trunc) =
+            tokio::time::timeout(Duration::from_millis(250), stderr_read)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default();
+        let truncated = stdout_trunc || stderr_trunc;
+
+        match outcome {
+            Some(status) => Ok((
+                status.success(),
+                status.code(),
+                stdout_str,
+                stderr_str,
+                truncated,
+                timeout_secs,
+            )),
+            None => Ok((false, None, stdout_str, stderr_str, truncated, timeout_secs)),
         }
     }
 
     pub(super) async fn tool_dispatch_opencode(&self, params: Value) -> Result<Value, GateError> {
         let p: DispatchOpencodeParams = from_value(params).map_err(|error| {
-            GateError::GithubApi(format!("parametros dispatch_opencode invalidos: {error}"))
+            GateError::InvalidParams(format!("parametros dispatch_opencode invalidos: {error}"))
         })?;
         let slug_str = normalize_slug(&p.repo);
         let slug = RepoSlug::new(&slug_str).map_err(|error| {
@@ -390,6 +618,7 @@ impl AppState {
         })?;
         let policy = self.load_policy()?;
         policy.validate_repo(&slug)?;
+        policy.check_writable(&slug)?;
         let repo_root = policy
             .local_path(&slug)
             .ok_or_else(|| GateError::PolicyDenied(format!("repo sin local_path: {}", slug.as_str())))?;
@@ -399,12 +628,12 @@ impl AppState {
                 .components()
                 .any(|c| matches!(c, std::path::Component::ParentDir))
             {
-                return Err(GateError::PolicyDenied(format!(
+                return Err(GateError::GateScopeDeny(format!(
                     "archivo no permitido (escape con ..): {path}"
                 )));
             }
             if policy.forbidden.is_match(path) {
-                return Err(GateError::PolicyDenied(format!("archivo prohibido: {path}")));
+                return Err(GateError::GateSecBlock(format!("archivo prohibido: {path}")));
             }
         }
 
@@ -418,208 +647,222 @@ impl AppState {
             p.timeout_secs.clamp(TIMEOUT_MIN_SECS, TIMEOUT_MAX_SECS)
         };
 
-        let full_prompt: String = if p.allowed_files.is_empty() {
-            p.task_prompt.clone()
-        } else {
-            format!(
-                "ALCANCE ESTRICTO: solo puedes modificar estos archivos: {}.\n\n{}",
-                p.allowed_files.join(", "),
-                p.task_prompt
-            )
+        // Inyeccion viva de cabecera de 3 lineas de .nemo/STATE.sil si existe.
+        let state_header = Self::read_state_header(Path::new(repo_root));
+        let mut full_prompt = String::new();
+        if let Some(hdr) = state_header {
+            full_prompt.push_str(&hdr);
+            full_prompt.push_str("\n\n");
+        }
+        if !p.allowed_files.is_empty() {
+            full_prompt.push_str(&format!(
+                "ALCANCE ESTRICTO: solo puedes modificar estos archivos: {}.\n\n",
+                p.allowed_files.join(", ")
+            ));
+        }
+        full_prompt.push_str(&p.task_prompt);
+
+        let slug_key = slug.as_str().to_string();
+        let job_id = format!(
+            "oc-{}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0),
+            JOB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+
+        // Semaforo global de concurrencia (maximo 2 trabajos opencode simultaneos).
+        let sem_permit = self
+            .opencode_sem
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                GateError::ConcurrencyCap(
+                    "limite global de concurrencia opencode alcanzado (max=2)".to_string(),
+                )
+            })?;
+
+        // Adquisicion atomica de opencode_active + repo_lock ANTES de spawn.
+        match self.opencode_active.entry(slug_key.clone()) {
+            Entry::Occupied(existing) => {
+                return Err(GateError::RepoLocked(format!(
+                    "repositorio bloqueado por el trabajo activo {}",
+                    existing.get()
+                )));
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(job_id.clone());
+            }
+        }
+
+        let repo_lock = self.repo_lock(slug.as_str());
+        let repo_guard = match repo_lock.try_lock_owned() {
+            Ok(g) => g,
+            Err(_) => {
+                self.opencode_active.remove(&slug_key);
+                return Err(GateError::RepoLocked(
+                    "repositorio bloqueado por otro trabajo".to_string(),
+                ));
+            }
+        };
+
+        let ephemeral_home = PathBuf::from("/tmp/nemo-gate-jobs").join(&job_id);
+        let _ = fs::create_dir_all(&ephemeral_home);
+
+        let guard = ActiveJobGuard {
+            slug_key: slug_key.clone(),
+            job_id: job_id.clone(),
+            active_map: Arc::clone(&self.opencode_active),
+            children_map: Arc::clone(&self.opencode_children),
+            index_cache: Arc::clone(&self.index_cache),
+            ephemeral_home: Some(ephemeral_home.clone()),
+            _repo_guard: repo_guard,
+            _sem_permit: sem_permit,
         };
 
         let base_head = git_cli::git_rev_parse_head(Path::new(repo_root)).unwrap_or_default();
+        let pre_snapshot = Self::snapshot_dirty_hashes(repo_root)?;
+
+        let mut cmd = build_opencode_command(Path::new(repo_root), &ephemeral_home, &full_prompt)?;
+        let child = cmd.kill_on_drop(true).spawn().map_err(|error| {
+            GateError::OcBootMiss(format!("no se pudo iniciar opencode en bwrap: {error}"))
+        })?;
+        let pgid = child.id().and_then(|pid| i32::try_from(pid).ok()).unwrap_or(0);
+        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        let handle_slot = Arc::new(Mutex::new(Some(RunningJobHandle {
+            pgid,
+            cancel_tx: Some(cancel_tx),
+        })));
+        self.opencode_children.insert(job_id.clone(), handle_slot);
 
         if p.async_mode {
-            let job_id = format!(
-                "oc-{}-{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0),
-                JOB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            );
-            let slug_key = slug.as_str().to_string();
-
-            // LOCK: rechazar si ya hay un trabajo mutante activo en este repo.
-            if let Some(active) = self.opencode_active.get(&slug_key) {
-                return Err(GateError::RepoLocked(format!(
-                    "repositorio bloqueado por el trabajo activo {}",
-                    active.value()
-                )));
-            }
-            self.opencode_active.insert(slug_key.clone(), job_id.clone());
-
-            // LOGS_LRU50: orden de insercion y eviccion FIFO al superar 50 trabajos.
             self.enqueue_opencode_job(job_id.clone()).await;
-
-            let job_entry = OpencodeJobStatusResult {
-                job_id: job_id.clone(),
-                repo: p.repo.clone(),
-                status: "running".to_string(),
-                ok: None,
-                exit_code: None,
-                stdout: String::new(),
-                stderr: String::new(),
-                truncated: false,
-                effective_timeout_secs: timeout_secs,
-                error: None,
-            };
-            self.opencode_jobs.insert(job_id.clone(), job_entry);
+            self.opencode_jobs.insert(
+                job_id.clone(),
+                OpencodeJobStatusResult {
+                    job_id: job_id.clone(),
+                    repo: p.repo.clone(),
+                    status: "running".to_string(),
+                    ok: None,
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    truncated: false,
+                    effective_timeout_secs: timeout_secs,
+                    error: None,
+                    files_touched: Vec::new(),
+                    first_err_line: None,
+                    wire_sil: None,
+                },
+            );
 
             let repo_root_bg = repo_root.to_string();
             let repo_slug_bg = p.repo.clone();
             let policy_bg = policy.clone();
             let allowed_bg = p.allowed_files.clone();
             let auto_rollback_bg = p.auto_rollback;
-            let timeout_secs_bg = timeout_secs;
-            let full_prompt_bg = full_prompt.clone();
             let jobs_bg = Arc::clone(&self.opencode_jobs);
             let job_id_bg = job_id.clone();
-            let index_cache_bg = Arc::clone(&self.index_cache);
-            let active_bg = Arc::clone(&self.opencode_active);
             let cancelled_bg = Arc::clone(&self.opencode_cancelled);
-            let repo_lock_bg = self.repo_lock(slug.as_str());
-            let pre_snapshot_bg = Self::snapshot_dirty_hashes(&repo_root_bg)?;
-
-            // Spawn opencode envuelto en bwrap (si disponible) y guarda el hijo para CANCEL.
-            let mut cmd = build_opencode_command(Path::new(&repo_root_bg), &full_prompt_bg);
-            let child = cmd
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(|error| GateError::GithubApi(format!("no se pudo spawn opencode: {error}")))?;
-            let child_slot = Arc::new(tokio::sync::Mutex::new(Some(child)));
-            self.opencode_children.insert(job_id.clone(), child_slot.clone());
 
             tokio::spawn(async move {
-                let _repo_guard = match repo_lock_bg.try_lock() {
-                    Ok(g) => g,
-                    Err(_) => {
-                        active_bg.remove(&slug_key);
+                let _guard = guard;
+                let run_res = Self::run_child_bounded(
+                    child,
+                    timeout_secs,
+                    OPENCODE_MAX_TAIL_BYTES,
+                    cancel_rx,
+                )
+                .await;
+
+                let (ok, exit_code, stdout, stderr, truncated, _effective) = match run_res {
+                    Ok(r) => r,
+                    Err(error) => {
                         cancelled_bg.remove(&job_id_bg);
-                        let _ = jobs_bg.insert(
+                        let err_msg = error.to_string();
+                        let wire = format_wire_sil(&repo_slug_bg, false, None, &[], Some(&err_msg));
+                        jobs_bg.insert(
                             job_id_bg.clone(),
                             OpencodeJobStatusResult {
-                                job_id: job_id_bg.clone(),
-                                repo: repo_slug_bg.clone(),
+                                job_id: job_id_bg,
+                                repo: repo_slug_bg,
                                 status: "failed".to_string(),
                                 ok: Some(false),
                                 exit_code: None,
                                 stdout: String::new(),
                                 stderr: String::new(),
                                 truncated: false,
-                                effective_timeout_secs: timeout_secs_bg,
-                                error: Some("repositorio bloqueado por otro trabajo".to_string()),
+                                effective_timeout_secs: timeout_secs,
+                                error: Some(err_msg.clone()),
+                                files_touched: Vec::new(),
+                                first_err_line: Some(err_msg),
+                                wire_sil: Some(wire),
                             },
                         );
-                        index_cache_bg.remove(&slug_key);
                         return;
                     }
                 };
-                let child = match child_slot.lock().await.take() {
-                    Some(c) => c,
-                    None => {
-                        active_bg.remove(&slug_key);
-                        cancelled_bg.remove(&job_id_bg);
-                        let _ = jobs_bg.insert(
-                            job_id_bg.clone(),
-                            OpencodeJobStatusResult {
-                                job_id: job_id_bg.clone(),
-                                repo: repo_slug_bg.clone(),
-                                status: "failed".to_string(),
-                                ok: Some(false),
-                                exit_code: None,
-                                stdout: String::new(),
-                                stderr: String::new(),
-                                truncated: false,
-                                effective_timeout_secs: timeout_secs_bg,
-                                error: Some(
-                                    "proceso de opencode no disponible para el trabajo".to_string(),
-                                ),
-                            },
-                        );
-                        index_cache_bg.remove(&slug_key);
-                        return;
-                    }
-                };
-                let (ok, exit_code, stdout, stderr, truncated, _effective) =
-                    match Self::run_opencode_child(child, timeout_secs_bg, OPENCODE_MAX_TAIL_BYTES)
-                        .await
-                    {
-                        Ok(result) => result,
-                        Err(error) => {
-                            active_bg.remove(&slug_key);
-                            cancelled_bg.remove(&job_id_bg);
-                            let _ = jobs_bg.insert(
-                                job_id_bg.clone(),
-                                OpencodeJobStatusResult {
-                                    job_id: job_id_bg.clone(),
-                                    repo: repo_slug_bg.clone(),
-                                    status: "failed".to_string(),
-                                    ok: Some(false),
-                                    exit_code: None,
-                                    stdout: String::new(),
-                                    stderr: String::new(),
-                                    truncated: false,
-                                    effective_timeout_secs: timeout_secs_bg,
-                                    error: Some(error.to_string()),
-                                },
-                            );
-                            index_cache_bg.remove(&slug_key);
-                            return;
-                        }
-                    };
+
                 let was_cancelled = cancelled_bg.remove(&job_id_bg).is_some();
-                let status = if was_cancelled {
-                    "cancelled".to_string()
-                } else if ok {
-                    "done".to_string()
-                } else {
-                    "failed".to_string()
-                };
-                let mut error: Option<String> = None;
-                if ok && !was_cancelled {
-                    if let Err(audit_error) = Self::audit_git_changes(
-                        &repo_root_bg,
-                        &policy_bg,
-                        &allowed_bg,
-                        &pre_snapshot_bg,
-                    )
-                    .await
-                    {
-                        error = Some(audit_error.to_string());
-                    }
-                } else if !ok {
-                    error = Some("opencode run finalizo sin exito".to_string());
-                }
-                // AUDIT_ROLLBACK: revertir si toco un forbidden_path o
-                // (auto_rollback y el gate fallo).
-                let _ = audit_and_rollback(
+                let audit = Self::audit_and_delta_rollback(
                     &repo_root_bg,
                     &policy_bg,
                     &base_head,
-                    ok,
+                    &allowed_bg,
+                    &pre_snapshot,
+                    ok && !was_cancelled,
                     auto_rollback_bg,
                     Some(&job_id_bg),
                 )
                 .await;
-                active_bg.remove(&slug_key);
+
+                let final_ok = ok && !was_cancelled && audit.violation.is_none();
+                let status = if was_cancelled {
+                    "cancelled".to_string()
+                } else if final_ok {
+                    "done".to_string()
+                } else {
+                    "failed".to_string()
+                };
+                let first_err = audit
+                    .violation
+                    .as_ref()
+                    .map(|e| e.to_string())
+                    .or_else(|| extract_first_err_line(&stdout, &stderr));
+                let error = if let Some(v) = audit.violation {
+                    Some(v.to_string())
+                } else if !ok && !was_cancelled {
+                    Some("opencode run finalizo sin exito".to_string())
+                } else {
+                    None
+                };
+                let wire = format_wire_sil(
+                    &repo_slug_bg,
+                    final_ok,
+                    exit_code,
+                    &audit.files_touched,
+                    first_err.as_deref(),
+                );
+
                 jobs_bg.insert(
                     job_id_bg.clone(),
                     OpencodeJobStatusResult {
                         job_id: job_id_bg,
                         repo: repo_slug_bg,
                         status,
-                        ok: Some(ok),
+                        ok: Some(final_ok),
                         exit_code,
                         stdout,
                         stderr,
                         truncated,
-                        effective_timeout_secs: timeout_secs_bg,
+                        effective_timeout_secs: timeout_secs,
                         error,
+                        files_touched: audit.files_touched,
+                        first_err_line: first_err,
+                        wire_sil: Some(wire),
                     },
                 );
-                index_cache_bg.remove(&slug_key);
             });
 
             return to_value(DispatchOpencodeResult {
@@ -632,96 +875,73 @@ impl AppState {
                 truncated: false,
                 job_id: Some(job_id),
                 status: Some("running".to_string()),
+                files_touched: Vec::new(),
+                first_err_line: None,
+                wire_sil: None,
             });
         }
 
-        // Ejecucion sincronica con el mismo LOCK (no hay dos mutantes concurrentes).
-        if let Some(active) = self.opencode_active.get(slug.as_str()) {
-            return Err(GateError::RepoLocked(format!(
-                "repositorio bloqueado por el trabajo activo {}",
-                active.value()
-            )));
-        }
-        self.opencode_active.insert(
-            slug.as_str().to_string(),
-            format!(
-                "oc-sync-{}",
-                JOB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            ),
-        );
-        let repo_lock = self.repo_lock(slug.as_str());
-        let _repo_guard = match repo_lock.try_lock() {
-            Ok(g) => g,
-            Err(_) => {
-                self.opencode_active.remove(slug.as_str());
-                return Err(GateError::RepoLocked(
-                    "repositorio bloqueado por otro trabajo".to_string(),
-                ));
-            }
-        };
+        // Modo sincrono: mantiene RAII guard y preserva stdout/stderr/exit_code aunque falle.
+        let _guard = guard;
+        let (ok, exit_code, stdout, stderr, truncated, effective_timeout_secs) =
+            Self::run_child_bounded(child, timeout_secs, OPENCODE_MAX_TAIL_BYTES, cancel_rx)
+                .await?;
 
-        let pre_snapshot = Self::snapshot_dirty_hashes(repo_root)?;
-        let mut cmd = build_opencode_command(Path::new(repo_root), &full_prompt);
-        let child = cmd
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|error| {
-                self.opencode_active.remove(slug.as_str());
-                GateError::GithubApi(format!("no se pudo spawn opencode: {error}"))
-            })?;
-        let result = Self::run_opencode_child(child, timeout_secs, OPENCODE_MAX_TAIL_BYTES).await;
-        let (ok, exit_code, stdout, stderr, truncated, effective_timeout_secs) = match result {
-            Ok(r) => r,
-            Err(error) => {
-                self.opencode_active.remove(slug.as_str());
-                return Err(error);
-            }
-        };
-        let mut gate_error: Option<GateError> = None;
-        if ok {
-            if let Err(audit_error) = Self::audit_git_changes(
-                repo_root,
-                &policy,
-                &p.allowed_files,
-                &pre_snapshot,
-            )
-            .await
-            {
-                gate_error = Some(audit_error);
-            }
+        let audit = Self::audit_and_delta_rollback(
+            repo_root,
+            &policy,
+            &base_head,
+            &p.allowed_files,
+            &pre_snapshot,
+            ok,
+            p.auto_rollback,
+            Some(&job_id),
+        )
+        .await;
+
+        let final_ok = ok && audit.violation.is_none();
+        let first_err = audit
+            .violation
+            .as_ref()
+            .map(|e| e.to_string())
+            .or_else(|| extract_first_err_line(&stdout, &stderr));
+        let wire = format_wire_sil(
+            &p.repo,
+            final_ok,
+            exit_code,
+            &audit.files_touched,
+            first_err.as_deref(),
+        );
+
+        let status_str = if final_ok {
+            "done"
+        } else if audit.rolled_back {
+            "rolled_back"
         } else {
-            gate_error = Some(GateError::GithubApi(
-                "opencode run finalizo sin exito".to_string(),
-            ));
-        }
-        // AUDIT_ROLLBACK: revertir si toco un forbidden_path o
-        // (auto_rollback y el gate fallo).
-        let _ = audit_and_rollback(repo_root, &policy, &base_head, ok, p.auto_rollback, None).await;
-        self.opencode_active.remove(slug.as_str());
-        self.index_cache.remove(slug.as_str());
-        if let Some(err) = gate_error {
-            return Err(err);
-        }
+            "failed"
+        };
 
         to_value(DispatchOpencodeResult {
             repo: p.repo,
-            ok,
+            ok: final_ok,
             exit_code,
             effective_timeout_secs,
             stdout,
             stderr,
             truncated,
             job_id: None,
-            status: Some(if ok { "done" } else { "failed" }.to_string()),
+            status: Some(status_str.to_string()),
+            files_touched: audit.files_touched,
+            first_err_line: first_err,
+            wire_sil: Some(wire),
         })
     }
 
-    /// Cancela un trabajo asincrono de opencode: envia SIGTERM y, tras un
-    /// timeout corto, SIGKILL. Marca el estado `cancelled` y libera el lock
-    /// del repositorio.
+    /// Cancela un trabajo asincrono de opencode via `oneshot` + `SIGTERM`/`SIGKILL`
+    /// sobre su grupo de procesos (`-pgid`). Normaliza el slug al liberar el lock.
     pub(super) async fn tool_opencode_job_cancel(&self, params: Value) -> Result<Value, GateError> {
         let p: OpencodeJobCancelParams = from_value(params).map_err(|error| {
-            GateError::GithubApi(format!("parametros opencode_job_cancel invalidos: {error}"))
+            GateError::InvalidParams(format!("parametros opencode_job_cancel invalidos: {error}"))
         })?;
         let mut entry = match self.opencode_jobs.get_mut(&p.job_id) {
             Some(e) => e,
@@ -734,7 +954,7 @@ impl AppState {
         };
         let already_terminal = matches!(
             entry.status.as_str(),
-            "done" | "failed" | "cancelled"
+            "done" | "failed" | "cancelled" | "rolled_back"
         );
         if already_terminal {
             return to_value(OpencodeJobCancelResult {
@@ -743,31 +963,31 @@ impl AppState {
                 status: entry.status.clone(),
             });
         }
-        let repo = entry.repo.clone();
-        // SIGTERM al proceso hijo (si todavia lo hay).
-        if let Some(slot) = self.opencode_children.get(&p.job_id) {
+        let repo_slug = normalize_slug(&entry.repo);
+        let handle_slot = self.opencode_children.get(&p.job_id).map(|r| Arc::clone(r.value()));
+        if let Some(slot) = handle_slot {
             let mut guard = slot.lock().await;
-            if let Some(child) = guard.as_mut() {
-                let _ = child.start_kill();
-            }
-            // SIGKILL tras timeout corto si aun vive.
-            let slot_cancel = slot.clone();
-            let job_id_cancel = p.job_id.clone();
-            let cancelled_bg = Arc::clone(&self.opencode_cancelled);
-            tokio::spawn(async move {
-                sleep(Duration::from_secs(5)).await;
-                let mut guard = slot_cancel.lock().await;
-                if let Some(mut child) = guard.take() {
-                    let _ = child.kill().await;
+            if let Some(handle) = guard.as_mut() {
+                let pgid = handle.pgid;
+                if let Some(tx) = handle.cancel_tx.take() {
+                    let _ = tx.send(());
                 }
-                let _ = cancelled_bg.remove(&job_id_cancel);
-            });
+                send_pgid_signal(pgid, SIGTERM);
+                let job_id_cancel = p.job_id.clone();
+                let cancelled_bg = Arc::clone(&self.opencode_cancelled);
+                tokio::spawn(async move {
+                    sleep(Duration::from_secs(5)).await;
+                    send_pgid_signal(pgid, SIGKILL);
+                    let _ = cancelled_bg.remove(&job_id_cancel);
+                });
+            }
         }
         self.opencode_cancelled.insert(p.job_id.clone(), ());
         entry.status = "cancelled".to_string();
         entry.ok = Some(false);
         entry.error = Some("trabajo cancelado por solicitud".to_string());
-        self.opencode_active.remove(&repo);
+        drop(entry);
+        self.opencode_active.remove(&repo_slug);
         to_value(OpencodeJobCancelResult {
             job_id: p.job_id,
             cancelled: true,
@@ -775,24 +995,34 @@ impl AppState {
         })
     }
 
-    /// Inserta un job_id en el orden FIFO y evicta los mas antiguos cuando se
-    /// supera MAX_JOBS (LOGS_LRU50), eliminandolos tambien de los mapas de
-    /// estado, hijos y cancelados.
+    /// Inserta un job_id en el orden FIFO y evicta los trabajos terminales mas
+    /// antiguos cuando se supera MAX_JOBS (LOGS_LRU50), sin evictar nunca `running`.
     pub(super) async fn enqueue_opencode_job(&self, job_id: String) {
         let mut order = self.opencode_order.lock().await;
-        order.push_back(job_id.clone());
-        while order.len() > MAX_JOBS {
-            if let Some(old) = order.pop_front() {
-                self.opencode_jobs.remove(&old);
-                self.opencode_children.remove(&old);
-                self.opencode_cancelled.remove(&old);
+        order.push_back(job_id);
+        let mut scanned = 0usize;
+        while order.len() > MAX_JOBS && scanned < order.len() {
+            if let Some(candidate) = order.pop_front() {
+                let is_running = self
+                    .opencode_jobs
+                    .get(&candidate)
+                    .map(|e| e.status == "running")
+                    .unwrap_or(false);
+                if is_running {
+                    order.push_back(candidate);
+                    scanned += 1;
+                } else {
+                    self.opencode_jobs.remove(&candidate);
+                    self.opencode_children.remove(&candidate);
+                    self.opencode_cancelled.remove(&candidate);
+                }
             }
         }
     }
 
     pub(super) async fn tool_opencode_job_status(&self, params: Value) -> Result<Value, GateError> {
         let p: OpencodeJobStatusParams = from_value(params).map_err(|error| {
-            GateError::GithubApi(format!("parametros opencode_job_status invalidos: {error}"))
+            GateError::InvalidParams(format!("parametros opencode_job_status invalidos: {error}"))
         })?;
         match self.opencode_jobs.get(&p.job_id) {
             Some(entry) => to_value(entry.value().clone()),
@@ -803,8 +1033,113 @@ impl AppState {
         }
     }
 
+    /// Lee `.nemo/STATE.sil` de un repositorio y devuelve su hash FNV-1a (CAS) y resumen de 3 lineas.
+    pub(super) async fn tool_ctx_resume(&self, params: Value) -> Result<Value, GateError> {
+        let p: CtxResumeParams = from_value(params).map_err(|error| {
+            GateError::InvalidParams(format!("parametros ctx_resume invalidos: {error}"))
+        })?;
+        let slug_str = normalize_slug(&p.repo);
+        let slug = RepoSlug::new(&slug_str).map_err(|error| {
+            GateError::PolicyDenied(format!("repo invalido: {error}"))
+        })?;
+        let policy = self.load_policy()?;
+        policy.validate_repo(&slug)?;
+        let repo_root = policy
+            .local_path(&slug)
+            .ok_or_else(|| GateError::PolicyDenied(format!("repo sin local_path: {}", slug.as_str())))?;
+
+        let state_path = Path::new(repo_root).join(".nemo/STATE.sil");
+        if !state_path.is_file() {
+            return to_value(CtxResumeResult {
+                repo: p.repo,
+                exists: false,
+                state_hash: String::new(),
+                summary_3lines: "@state_hash=empty\n@phase=unset\n@next=unset".to_string(),
+                content: String::new(),
+            });
+        }
+        let content = fs::read_to_string(&state_path).map_err(|error| {
+            GateError::GitExec(format!("no se pudo leer .nemo/STATE.sil: {error}"))
+        })?;
+        let state_hash = format!("{:016x}", Self::fnv1a_64(content.as_bytes()));
+        let summary_3lines = summarize_state_3lines(&state_hash, &content);
+        to_value(CtxResumeResult {
+            repo: p.repo,
+            exists: true,
+            state_hash,
+            summary_3lines,
+            content,
+        })
+    }
+
+    /// Actualiza `.nemo/STATE.sil` de forma atomica (tmp + rename) verificando
+    /// `expected_hash` (FNV-1a 64-bit CAS).
+    pub(super) async fn tool_ctx_checkpoint(&self, params: Value) -> Result<Value, GateError> {
+        let p: CtxCheckpointParams = from_value(params).map_err(|error| {
+            GateError::InvalidParams(format!("parametros ctx_checkpoint invalidos: {error}"))
+        })?;
+        let slug_str = normalize_slug(&p.repo);
+        let slug = RepoSlug::new(&slug_str).map_err(|error| {
+            GateError::PolicyDenied(format!("repo invalido: {error}"))
+        })?;
+        let policy = self.load_policy()?;
+        policy.validate_repo(&slug)?;
+        policy.check_writable(&slug)?;
+        let repo_root = policy
+            .local_path(&slug)
+            .ok_or_else(|| GateError::PolicyDenied(format!("repo sin local_path: {}", slug.as_str())))?;
+
+        let repo_lock = self.repo_lock(slug.as_str());
+        let _repo_guard = repo_lock.lock().await;
+
+        let nemo_dir = Path::new(repo_root).join(".nemo");
+        let state_path = nemo_dir.join("STATE.sil");
+        let current_hash = if state_path.is_file() {
+            let cur = fs::read(&state_path).map_err(|error| {
+                GateError::GitExec(format!("no se pudo leer .nemo/STATE.sil: {error}"))
+            })?;
+            format!("{:016x}", Self::fnv1a_64(&cur))
+        } else {
+            String::new()
+        };
+
+        if current_hash != p.expected_hash {
+            return Err(GateError::StateCas(format!(
+                "CAS mismatch en .nemo/STATE.sil: esperado='{}', actual='{}'",
+                p.expected_hash, current_hash
+            )));
+        }
+
+        fs::create_dir_all(&nemo_dir).map_err(|error| {
+            GateError::GitExec(format!("no se pudo crear .nemo/: {error}"))
+        })?;
+        let tmp_path = nemo_dir.join(format!(".STATE.sil.tmp.{}", std::process::id()));
+        fs::write(&tmp_path, p.content.as_bytes()).map_err(|error| {
+            GateError::GitExec(format!("no se pudo escribir temporal de STATE.sil: {error}"))
+        })?;
+        fs::rename(&tmp_path, &state_path).map_err(|error| {
+            let _ = fs::remove_file(&tmp_path);
+            GateError::GitExec(format!("no se pudo reemplazar .nemo/STATE.sil: {error}"))
+        })?;
+
+        let new_hash = format!("{:016x}", Self::fnv1a_64(p.content.as_bytes()));
+        to_value(CtxCheckpointResult {
+            repo: p.repo,
+            prev_hash: current_hash,
+            new_hash,
+            bytes: p.content.len(),
+        })
+    }
+
+    fn read_state_header(repo_root: &Path) -> Option<String> {
+        let state_path = repo_root.join(".nemo/STATE.sil");
+        let content = fs::read_to_string(state_path).ok()?;
+        let hash = format!("{:016x}", Self::fnv1a_64(content.as_bytes()));
+        Some(summarize_state_3lines(&hash, &content))
+    }
+
     /// Hash FNV-1a de 64 bits sobre `bytes`.
-    fn fnv1a_64(bytes: &[u8]) -> u64 {
+    pub(super) fn fnv1a_64(bytes: &[u8]) -> u64 {
         let mut hash: u64 = 0xcbf2_9ce4_8422_2323;
         for &byte in bytes {
             hash ^= byte as u64;
@@ -823,9 +1158,9 @@ impl AppState {
         let output = std::process::Command::new("git")
             .args(["status", "--porcelain", "-uall"])
             .current_dir(repo_root)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
             .output()
             .map_err(|error| {
                 GateError::GitExec(format!("no se pudo ejecutar git status: {error}"))
@@ -849,63 +1184,134 @@ impl AppState {
         Ok(snapshot)
     }
 
-    /// Audita `git status --porcelain -uall` de `repo_root` pero solo
-    /// inspecciona los archivos cuyo estado/hash cambiaron o aparecieron
-    /// respecto al `pre_snapshot` capturado antes del job opencode,
-    /// ignorando archivos sucios pre-existentes que no fueron tocados.
-    async fn audit_git_changes(
+    /// Audita cambios delta (incluyendo anti-bypass `git commit` verificando `HEAD != base_head`)
+    /// y ejecuta rollback **solo sobre archivos delta** preservando archivos sucios previos.
+    #[allow(clippy::too_many_arguments)]
+    async fn audit_and_delta_rollback(
         repo_root: &str,
         policy: &Policy,
+        base_head: &str,
         allowed_files: &[String],
         pre_snapshot: &HashMap<String, Option<u64>>,
-    ) -> Result<(), GateError> {
-        let output = tokio::process::Command::new("git")
+        ok: bool,
+        auto_rollback: bool,
+        job_id: Option<&str>,
+    ) -> DeltaAuditOutcome {
+        let mut files_touched: Vec<String> = Vec::new();
+        let mut touched_untracked: Vec<String> = Vec::new();
+        let mut touched_forbidden: Vec<String> = Vec::new();
+        let mut violation: Option<GateError> = None;
+
+        // 1. Anti-bypass: detectar si el subproceso creo commits locales (HEAD != base_head).
+        let current_head = git_cli::git_rev_parse_head(Path::new(repo_root)).unwrap_or_default();
+        let head_changed = !base_head.is_empty() && !current_head.is_empty() && current_head != base_head;
+        if head_changed {
+            violation = Some(GateError::GateSecBlock(format!(
+                "bypass detectado: HEAD cambio de {base_head} a {current_head}"
+            )));
+            let _ = tokio::process::Command::new("git")
+                .args(["reset", "--mixed", base_head])
+                .current_dir(repo_root)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+
+        // 2. Inspeccionar working tree y aislar solo el delta respecto a `pre_snapshot`.
+        if let Ok(output) = tokio::process::Command::new("git")
             .args(["status", "--porcelain", "-uall"])
             .current_dir(repo_root)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
             .output()
             .await
-            .map_err(|error| {
-                GateError::GitExec(format!("no se pudo ejecutar git status: {error}"))
-            })?;
-        if !output.status.success() {
-            return Ok(());
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        for line in stdout.lines() {
-            let line = line.trim_end();
-            if line.is_empty() {
-                continue;
-            }
-            let mut ruta = line.get(3..).unwrap_or(line).trim();
-            ruta = ruta.split(" -> ").last().unwrap_or(ruta).trim();
-            ruta = ruta.strip_prefix("./").unwrap_or(ruta);
-            let full_path = Path::new(repo_root).join(ruta);
-            let current_hash = fs::read(&full_path).ok().map(|content| Self::fnv1a_64(&content));
-            // Ignorar archivos ya sucios antes del job que no cambiaron.
-            if let Some(pre_hash) = pre_snapshot.get(ruta) {
-                if pre_hash == &current_hash {
-                    continue;
+        {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                for line in stdout.lines() {
+                    let line = line.trim_end();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let is_untracked = line.starts_with("??");
+                    let mut ruta = line.get(3..).unwrap_or(line).trim();
+                    ruta = ruta.split(" -> ").last().unwrap_or(ruta).trim();
+                    ruta = ruta.strip_prefix("./").unwrap_or(ruta);
+
+                    let full_path = Path::new(repo_root).join(ruta);
+                    let current_hash = fs::read(&full_path).ok().map(|c| Self::fnv1a_64(&c));
+                    if let Some(pre_hash) = pre_snapshot.get(ruta) {
+                        if pre_hash == &current_hash {
+                            continue;
+                        }
+                    }
+
+                    files_touched.push(ruta.to_string());
+                    if is_untracked && !pre_snapshot.contains_key(ruta) {
+                        touched_untracked.push(ruta.to_string());
+                    }
+
+                    if policy.forbidden.is_match(ruta) {
+                        touched_forbidden.push(ruta.to_string());
+                        if violation.is_none() {
+                            violation = Some(GateError::GateSecBlock(format!(
+                                "cambio en ruta prohibida: {ruta}"
+                            )));
+                        }
+                    } else if !allowed_files.is_empty() {
+                        let permitido = allowed_files
+                            .iter()
+                            .any(|f| f.strip_prefix("./").unwrap_or(f) == ruta);
+                        if !permitido && violation.is_none() {
+                            violation = Some(GateError::GateScopeDeny(format!(
+                                "cambio fuera del alcance permitido: {ruta}"
+                            )));
+                        }
+                    }
                 }
             }
-            if policy.forbidden.is_match(ruta) {
-                return Err(GateError::PolicyDenied(format!(
-                    "cambio en ruta prohibida: {ruta}"
-                )));
-            }
-            if !allowed_files.is_empty() {
-                let permitido = allowed_files
-                    .iter()
-                    .any(|f| f.strip_prefix("./").unwrap_or(f) == ruta);
-                if !permitido {
-                    return Err(GateError::PolicyDenied(format!(
-                        "cambio fuera del alcance permitido: {ruta}"
-                    )));
+        }
+
+        let must_rollback =
+            head_changed || !touched_forbidden.is_empty() || violation.is_some() || (auto_rollback && !ok);
+
+        if must_rollback && !files_touched.is_empty() {
+            for ruta in &files_touched {
+                if touched_untracked.contains(ruta) {
+                    let _ = fs::remove_file(Path::new(repo_root).join(ruta));
+                } else {
+                    let _ = tokio::process::Command::new("git")
+                        .args(["checkout", "--", ruta])
+                        .current_dir(repo_root)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .await;
                 }
             }
+            let record = serde_json::json!({
+                "event": "opencode_delta_rollback",
+                "job_id": job_id,
+                "repo": repo_root,
+                "base_head": base_head,
+                "head_changed": head_changed,
+                "rolled_back": true,
+                "ok": ok,
+                "auto_rollback": auto_rollback,
+                "files_touched": files_touched,
+                "touched_forbidden": touched_forbidden,
+            });
+            append_audit_line(&record);
         }
-        Ok(())
+
+        DeltaAuditOutcome {
+            files_touched,
+            violation,
+            rolled_back: must_rollback,
+        }
     }
 }

@@ -6,12 +6,30 @@ use nemo_core::policy::Policy;
 use serde_json::json;
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{oneshot, Mutex};
 
 /// Devuelve si `valor` usa el esquema de autorizacion Bearer.
 /// Rechaza `Basic `, `?token=` y cualquier esquema distinto de Bearer.
 fn es_bearer_scheme(valor: &str) -> bool {
     valor.starts_with("Bearer ")
+}
+
+fn make_job_status(job_id: &str, repo: &str, status: &str) -> OpencodeJobStatusResult {
+    OpencodeJobStatusResult {
+        job_id: job_id.to_string(),
+        repo: repo.to_string(),
+        status: status.to_string(),
+        ok: if status == "done" { Some(true) } else { None },
+        exit_code: if status == "done" { Some(0) } else { None },
+        stdout: String::new(),
+        stderr: String::new(),
+        truncated: false,
+        effective_timeout_secs: 0,
+        error: None,
+        files_touched: Vec::new(),
+        first_err_line: None,
+        wire_sil: None,
+    }
 }
 
 #[test]
@@ -291,13 +309,12 @@ async fn file_read_rechaza_rango_invertido() -> Result<(), GateError> {
     Ok(())
 }
 
-// ---------------- Fase 2A ----------------
+// ---------------- Fase 2A / B2 ----------------
 
 #[tokio::test]
 async fn opencode_lock_rechaza_segundo_job_concurrent() -> Result<(), GateError> {
     let _ = std::env::set_current_dir("/home/javier-h/Proyectos/nemo-gate");
     let state = AppState::new(None)?;
-    // Simula un trabajo mutante activo sobre el mismo repo.
     state
         .opencode_active
         .insert("4ndres30/nemo-gate".to_string(), "oc-ya-corriendo".to_string());
@@ -320,6 +337,26 @@ async fn opencode_lock_rechaza_segundo_job_concurrent() -> Result<(), GateError>
         err.to_string().contains("oc-ya-corriendo"),
         "debe indicar el job_id activo, obtuvo: {err}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn opencode_concurrency_cap_rechaza_tercer_job() -> Result<(), GateError> {
+    let _ = std::env::set_current_dir("/home/javier-h/Proyectos/nemo-gate");
+    let state = AppState::new(None)?;
+    let _p1 = state.opencode_sem.clone().try_acquire_owned();
+    let _p2 = state.opencode_sem.clone().try_acquire_owned();
+    let params = json!({
+        "repo": "4ndres30/nemo-gate",
+        "task_prompt": "hola",
+        "async_mode": true,
+    });
+    let result = state.tool_dispatch_opencode(params).await;
+    let err = match result {
+        Err(error) => error,
+        Ok(_) => unreachable!("esperaba E_CONCURRENCY_CAP"),
+    };
+    assert_eq!(err.code(), "E_CONCURRENCY_CAP");
     Ok(())
 }
 
@@ -352,46 +389,35 @@ forbidden_paths:
 }
 
 #[tokio::test]
-async fn logs_lru50_evicta_los_mas_antiguos_sobre_50() -> Result<(), GateError> {
+async fn logs_lru50_evicta_terminales_y_nunca_running() -> Result<(), GateError> {
     let state = AppState::new(None)?;
-    for i in 1..=55usize {
+    // Insertar 1 job running al inicio y 54 terminales despues.
+    state
+        .opencode_jobs
+        .insert("job-running".to_string(), make_job_status("job-running", "r", "running"));
+    state.enqueue_opencode_job("job-running".to_string()).await;
+
+    for i in 1..=54usize {
         let jid = format!("job-{i}");
-        state.opencode_jobs.insert(
-            jid.clone(),
-            OpencodeJobStatusResult {
-                job_id: jid.clone(),
-                repo: "r".to_string(),
-                status: "running".to_string(),
-                ok: None,
-                exit_code: None,
-                stdout: String::new(),
-                stderr: String::new(),
-                truncated: false,
-                effective_timeout_secs: 0,
-                error: None,
-            },
-        );
+        state
+            .opencode_jobs
+            .insert(jid.clone(), make_job_status(&jid, "r", "done"));
         state.enqueue_opencode_job(jid).await;
     }
     let order = state.opencode_order.lock().await;
-    assert_eq!(
-        order.len(),
-        50,
-        "debe mantener maximo 50 trabajos, obtuvo {}",
-        order.len()
-    );
+    assert_eq!(order.len(), 50);
     drop(order);
     assert!(
-        state.opencode_jobs.get(&"job-1".to_string()).is_none(),
-        "job-1 debe haber sido evictado"
+        state.opencode_jobs.get("job-running").is_some(),
+        "job running nunca debe ser evictado"
     );
     assert!(
-        state.opencode_jobs.get(&"job-5".to_string()).is_none(),
-        "job-5 debe haber sido evictado"
+        state.opencode_jobs.get("job-1").is_none(),
+        "job-1 terminal debe haber sido evictado"
     );
     assert!(
-        state.opencode_jobs.get(&"job-55".to_string()).is_some(),
-        "job-55 debe conservarse"
+        state.opencode_jobs.get("job-54").is_some(),
+        "job-54 debe conservarse"
     );
     assert_eq!(state.opencode_jobs.len(), 50);
     Ok(())
@@ -429,7 +455,6 @@ async fn gates_yaml_parser_lee_comandos_argv() -> Result<(), GateError> {
             "warnings".to_string()
         ])
     );
-    // Sin fichero -> mapa vacio (fallback a puertas hardcodeadas).
     let vacio = super::gates::load_gate_commands(&tmp.join("no-existe"))?;
     assert!(vacio.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
@@ -441,30 +466,23 @@ async fn opencode_job_cancel_libera_lock_y_marca_cancelado() -> Result<(), GateE
     let state = AppState::new(None)?;
     let job_id = "oc-test-cancel".to_string();
     let repo = "4ndres30/nemo-gate".to_string();
-    // Proceso hijo real que tarda, para verificar SIGTERM/SIGKILL.
-    let child = tokio::process::Command::new("sleep")
+    let mut child = tokio::process::Command::new("sleep")
         .args(["30"])
+        .process_group(0)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| GateError::GithubApi(format!("no se pudo spawn sleep: {e}")))?;
-    let slot = Arc::new(Mutex::new(Some(child)));
-    state.opencode_children.insert(job_id.clone(), slot.clone());
-    state.opencode_jobs.insert(
-        job_id.clone(),
-        OpencodeJobStatusResult {
-            job_id: job_id.clone(),
-            repo: repo.clone(),
-            status: "running".to_string(),
-            ok: None,
-            exit_code: None,
-            stdout: String::new(),
-            stderr: String::new(),
-            truncated: false,
-            effective_timeout_secs: 0,
-            error: None,
-        },
-    );
+    let pgid = child.id().and_then(|p| i32::try_from(p).ok()).unwrap_or(0);
+    let (cancel_tx, _cancel_rx) = oneshot::channel::<()>();
+    let slot = Arc::new(Mutex::new(Some(RunningJobHandle {
+        pgid,
+        cancel_tx: Some(cancel_tx),
+    })));
+    state.opencode_children.insert(job_id.clone(), slot);
+    state
+        .opencode_jobs
+        .insert(job_id.clone(), make_job_status(&job_id, "nemo-gate", "running"));
     state.opencode_active.insert(repo.clone(), job_id.clone());
 
     let params = json!({ "job_id": job_id });
@@ -483,10 +501,8 @@ async fn opencode_job_cancel_libera_lock_y_marca_cancelado() -> Result<(), GateE
         value.get("status").and_then(|v| v.as_str()),
         Some("cancelled")
     );
-
-    // El lock del repo debe liberarse.
+    // El lock del repo (normalizado) debe liberarse incluso si entry.repo era corto.
     assert!(state.opencode_active.get(&repo).is_none(), "lock debe liberarse");
-    // El estado del trabajo refleja cancelado.
     let st = state
         .tool_opencode_job_status(json!({ "job_id": job_id }))
         .await?;
@@ -494,6 +510,8 @@ async fn opencode_job_cancel_libera_lock_y_marca_cancelado() -> Result<(), GateE
         st.get("status").and_then(|v| v.as_str()),
         Some("cancelled")
     );
+    let _ = child.kill().await;
+    let _ = child.wait().await;
     Ok(())
 }
 
@@ -519,21 +537,9 @@ async fn opencode_job_cancel_rechaza_job_desconocido() -> Result<(), GateError> 
 async fn opencode_job_cancel_ya_terminal_no_falla() -> Result<(), GateError> {
     let state = AppState::new(None)?;
     let job_id = "oc-test-terminal".to_string();
-    state.opencode_jobs.insert(
-        job_id.clone(),
-        OpencodeJobStatusResult {
-            job_id: job_id.clone(),
-            repo: "4ndres30/nemo-gate".to_string(),
-            status: "done".to_string(),
-            ok: Some(true),
-            exit_code: Some(0),
-            stdout: String::new(),
-            stderr: String::new(),
-            truncated: false,
-            effective_timeout_secs: 0,
-            error: None,
-        },
-    );
+    state
+        .opencode_jobs
+        .insert(job_id.clone(), make_job_status(&job_id, "4ndres30/nemo-gate", "done"));
     let result = state.tool_opencode_job_cancel(json!({ "job_id": job_id })).await;
     assert!(result.is_ok(), "cancel ya terminal debe tener exito: {result:?}");
     let value = match result {
@@ -545,5 +551,24 @@ async fn opencode_job_cancel_ya_terminal_no_falla() -> Result<(), GateError> {
         Some(false),
         "ya terminal no se marca cancelado"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn ctx_checkpoint_rechaza_cas_mismatch() -> Result<(), GateError> {
+    let _ = std::env::set_current_dir("/home/javier-h/Proyectos/nemo-gate");
+    let state = AppState::new(None)?;
+    let result = state
+        .tool_ctx_checkpoint(json!({
+            "repo": "4ndres30/nemo-gate",
+            "expected_hash": "deadbeef00000000",
+            "content": "@phase=test\n"
+        }))
+        .await;
+    let err = match result {
+        Err(error) => error,
+        Ok(_) => unreachable!("esperaba E_STATE_CAS"),
+    };
+    assert_eq!(err.code(), "E_STATE_CAS");
     Ok(())
 }

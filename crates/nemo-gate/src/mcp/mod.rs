@@ -20,7 +20,7 @@ use crate::repo_ops::{create_repo, file_write};
 use dashmap::DashMap;
 use nemo_compute::error::ComputeError;
 use nemo_compute::guardrails::{CancelFlag, TimeoutConfig};
-use nemo_compute::mcp::{compute_tool_schemas, ComputeSimParams};
+use nemo_compute::mcp::compute_tool_schemas;
 use nemo_core::error::GateError;
 use nemo_core::policy::Policy;
 use nemo_core::RepoIndex;
@@ -29,7 +29,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Mutex;
+use tokio::sync::{oneshot, Mutex, Semaphore};
 
 pub const POLICY_PATH: &str = "policy.yaml";
 
@@ -40,10 +40,21 @@ pub(super) const FORBIDDEN_PATHS: &[&str] = &[
     ".github/workflows/**",
     "**/*.pem",
     "**/*.key",
+    ".git/hooks/**",
+    ".git/config",
 ];
 
 /// TTL del cache caliente de `RepoIndex` en segundos.
 const INDEX_CACHE_TTL_SECS: u64 = 10;
+
+/// Tope global de concurrencia para `dispatch_opencode` (E_CONCURRENCY_CAP).
+const OPENCODE_CONCURRENCY_CAP: usize = 2;
+
+/// Handle de un trabajo opencode en ejecucion para cancelacion por PGID + oneshot.
+pub struct RunningJobHandle {
+    pub pgid: i32,
+    pub cancel_tx: Option<oneshot::Sender<()>>,
+}
 
 /// Entrada en cache caliente del indice de un repositorio.
 #[derive(Clone)]
@@ -79,12 +90,12 @@ pub struct AppState {
     pub repo_locks: Arc<DashMap<String, Arc<Mutex<()>>>>,
     /// job_id del trabajo mutante activo por repo (para REPO_LOCKED).
     pub opencode_active: Arc<DashMap<String, String>>,
-    /// Proceso hijo de cada trabajo opencode asincrono (para CANCEL).
-    pub opencode_children: Arc<DashMap<String, Arc<Mutex<Option<tokio::process::Child>>>>>,
+    /// Handle PGID + oneshot de cada trabajo opencode en ejecucion (para CANCEL).
+    pub opencode_children: Arc<DashMap<String, Arc<Mutex<Option<RunningJobHandle>>>>>,
     /// Conjunto de job_ids marcados como cancelados.
     pub opencode_cancelled: Arc<DashMap<String, ()>>,
-    /// Bandera de cancelación cooperativa para cómputo SIM (nc_timeout_kill).
-    pub compute_cancel: Arc<CancelFlag>,
+    /// Semaforo global de concurrencia opencode (maximo 2 simultaneos).
+    pub opencode_sem: Arc<Semaphore>,
     /// Orden de insercion de job_ids para eviccion FIFO (maximo 50, LOGS_LRU50).
     pub opencode_order: Arc<Mutex<VecDeque<String>>>,
 }
@@ -100,7 +111,7 @@ impl AppState {
             opencode_active: Arc::new(DashMap::new()),
             opencode_children: Arc::new(DashMap::new()),
             opencode_cancelled: Arc::new(DashMap::new()),
-            compute_cancel: Arc::new(CancelFlag::new()),
+            opencode_sem: Arc::new(Semaphore::new(OPENCODE_CONCURRENCY_CAP)),
             opencode_order: Arc::new(Mutex::new(VecDeque::new())),
         })
     }
@@ -148,7 +159,6 @@ impl AppState {
                         to_value(&s).unwrap_or(Value::Null)
                     })
                     .collect();
-                // Herramientas de cómputo Fase 2B (nemo-compute).
                 let compute_schemas = compute_tool_schemas().map_err(compute_err_to_gate)?;
                 for cs in compute_schemas {
                     schemas.push(serde_json::json!({
@@ -179,6 +189,8 @@ impl AppState {
             "opencode_job_cancel" => Some(self.tool_opencode_job_cancel(params).await?),
             "create_repo" => Some(self.tool_create_repo(params).await?),
             "file_write" => Some(self.tool_file_write(params).await?),
+            "ctx_resume" => Some(self.tool_ctx_resume(params).await?),
+            "ctx_checkpoint" => Some(self.tool_ctx_checkpoint(params).await?),
             "compute_exact" => Some(self.tool_compute_exact(params).await?),
             "compute_binary" => Some(self.tool_compute_binary(params).await?),
             "compute_math" => Some(self.tool_compute_math(params).await?),
@@ -218,7 +230,7 @@ impl AppState {
         let name = params
             .get("name")
             .and_then(|n| n.as_str())
-            .ok_or_else(|| GateError::PolicyDenied("falta params.name".to_string()))?;
+            .ok_or_else(|| GateError::InvalidParams("falta params.name".to_string()))?;
         let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
         let result: Result<Value, GateError> = match name {
             "repo_status" => self.tool_repo_status(arguments).await,
@@ -240,6 +252,8 @@ impl AppState {
             "opencode_job_cancel" => self.tool_opencode_job_cancel(arguments).await,
             "create_repo" => self.tool_create_repo(arguments).await,
             "file_write" => self.tool_file_write(arguments).await,
+            "ctx_resume" => self.tool_ctx_resume(arguments).await,
+            "ctx_checkpoint" => self.tool_ctx_checkpoint(arguments).await,
             "compute_exact" => self.tool_compute_exact(arguments).await,
             "compute_binary" => self.tool_compute_binary(arguments).await,
             "compute_math" => self.tool_compute_math(arguments).await,
@@ -328,73 +342,51 @@ impl AppState {
         file_write(self, params).await
     }
 
-    async fn tool_compute_exact(&self, params: Value) -> Result<Value, GateError> {
-        let arguments = params;
-        let result = tokio::task::spawn_blocking(move || {
-            nemo_compute::mcp::dispatch_compute_tool("compute_exact", arguments, &CancelFlag::new())
-        })
-        .await
-        .map_err(|e| GateError::GithubApi(format!("compute_exact tarea falló: {e}")))?;
-        result.map_err(compute_err_to_gate)
-    }
-
-    async fn tool_compute_binary(&self, params: Value) -> Result<Value, GateError> {
-        let arguments = params;
-        let result = tokio::task::spawn_blocking(move || {
-            nemo_compute::mcp::dispatch_compute_tool("compute_binary", arguments, &CancelFlag::new())
-        })
-        .await
-        .map_err(|e| GateError::GithubApi(format!("compute_binary tarea falló: {e}")))?;
-        result.map_err(compute_err_to_gate)
-    }
-
-    async fn tool_compute_math(&self, params: Value) -> Result<Value, GateError> {
-        let arguments = params;
-        let result = tokio::task::spawn_blocking(move || {
-            nemo_compute::mcp::dispatch_compute_tool("compute_math", arguments, &CancelFlag::new())
-        })
-        .await
-        .map_err(|e| GateError::GithubApi(format!("compute_math tarea falló: {e}")))?;
-        result.map_err(compute_err_to_gate)
-    }
-
-    async fn tool_compute_sim(&self, params: Value) -> Result<Value, GateError> {
-        let p: ComputeSimParams = serde_json::from_value(params.clone()).map_err(|e| {
-            GateError::GithubApi(format!("compute_sim params inválidos: {e}"))
-        })?;
-        let timeout = TimeoutConfig::new(p.timeout_ms).map_err(compute_err_to_gate)?;
-        let flag = Arc::clone(&self.compute_cancel);
+    /// Ejecuta una herramienta de `nemo-compute` con `CancelFlag` por solicitud
+    /// y `tokio::time::timeout` cooperativo, mapeando errores a `GateError::Compute`.
+    async fn run_compute_tool(
+        &self,
+        tool_name: &'static str,
+        params: Value,
+    ) -> Result<Value, GateError> {
+        let requested_timeout = params.get("timeout_ms").and_then(|v| v.as_u64());
+        let timeout = TimeoutConfig::new(requested_timeout).map_err(compute_err_to_gate)?;
+        let flag = Arc::new(CancelFlag::new());
         let flag_blocking = Arc::clone(&flag);
         let handle = tokio::task::spawn_blocking(move || {
-            nemo_compute::mcp::dispatch_compute_tool("compute_sim", params, &flag_blocking)
+            nemo_compute::mcp::dispatch_compute_tool(tool_name, params, &flag_blocking)
         });
         let result = tokio::time::timeout(Duration::from_millis(timeout.timeout_ms), handle)
             .await
             .map_err(|_elapsed| {
                 flag.cancel();
-                GateError::GithubApi(format!(
-                    "[E_COMPUTE_TIMEOUT] compute_sim excedió timeout_ms={}",
+                GateError::Compute(format!(
+                    "[E_COMPUTE_TIMEOUT] {tool_name} excedio timeout_ms={}",
                     timeout.timeout_ms
                 ))
             })?
-            .map_err(|e| GateError::GithubApi(format!("compute_sim tarea falló: {e}")))?;
+            .map_err(|e| GateError::Compute(format!("{tool_name} tarea fallo: {e}")))?;
         result.map_err(compute_err_to_gate)
+    }
+
+    async fn tool_compute_exact(&self, params: Value) -> Result<Value, GateError> {
+        self.run_compute_tool("compute_exact", params).await
+    }
+
+    async fn tool_compute_binary(&self, params: Value) -> Result<Value, GateError> {
+        self.run_compute_tool("compute_binary", params).await
+    }
+
+    async fn tool_compute_math(&self, params: Value) -> Result<Value, GateError> {
+        self.run_compute_tool("compute_math", params).await
+    }
+
+    async fn tool_compute_sim(&self, params: Value) -> Result<Value, GateError> {
+        self.run_compute_tool("compute_sim", params).await
     }
 }
 
-/// Mapea un `ComputeError` a `GateError` preservando el código máquina
-/// `E_COMPUTE_*` en el mensaje para diagnóstico JSON-RPC.
+/// Mapea un `ComputeError` a `GateError::Compute` preservando el codigo maquina `E_COMPUTE_*`.
 fn compute_err_to_gate(e: ComputeError) -> GateError {
-    GateError::GithubApi(format!("[{}] {}", e.code(), e))
-}
-
-/// Devuelve los ultimos `max_bytes` de `bytes` como UTF-8, sustituyendo
-/// secuencias de bytes cortadas por el caracter de reemplazo Unicode.
-pub(super) fn truncate_tail_utf8(bytes: &[u8], max_bytes: usize) -> String {
-    let tail = if bytes.len() > max_bytes {
-        &bytes[bytes.len() - max_bytes..]
-    } else {
-        bytes
-    };
-    String::from_utf8_lossy(tail).to_string()
+    GateError::Compute(format!("[{}] {}", e.code(), e))
 }

@@ -1,6 +1,6 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! Parametros y esquemas de las 7 tools MCP.
+//! Parametros y esquemas de las tools MCP de nemo-gate.
 //! Cada struct tiene todos sus campos obligatorios (`required`).
 
 use nemo_core::error::GateError;
@@ -281,6 +281,12 @@ pub struct DispatchOpencodeResult {
     pub job_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files_touched: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_err_line: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_sil: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -303,6 +309,12 @@ pub struct OpencodeJobStatusResult {
     pub effective_timeout_secs: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files_touched: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_err_line: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_sil: Option<String>,
 }
 
 /// Parametros de `opencode_job_cancel`: cancela un trabajo asincrono de opencode.
@@ -356,11 +368,43 @@ pub struct FileWriteResult {
     pub committed: bool,
 }
 
+/// Params de `ctx_resume`: lee `.nemo/STATE.sil` y devuelve su hash FNV-1a (CAS).
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct CtxResumeParams {
+    pub repo: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, JsonSchema)]
+pub struct CtxResumeResult {
+    pub repo: String,
+    pub exists: bool,
+    pub state_hash: String,
+    pub summary_3lines: String,
+    pub content: String,
+}
+
+/// Params de `ctx_checkpoint`: actualiza `.nemo/STATE.sil` con CAS FNV-1a.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct CtxCheckpointParams {
+    pub repo: String,
+    /// Hash FNV-1a 64-bit hexadecimal esperado (vacio solo si STATE.sil no existe).
+    pub expected_hash: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, JsonSchema)]
+pub struct CtxCheckpointResult {
+    pub repo: String,
+    pub prev_hash: String,
+    pub new_hash: String,
+    pub bytes: usize,
+}
+
 fn default_true() -> bool {
     true
 }
 
-/// Registro de esquemas JSON de las 15 tools (autogenerado por schemars).
+/// Registro de esquemas JSON de las tools MCP (autogenerado por schemars).
 #[derive(Debug, Clone, Serialize)]
 pub struct ToolSchema {
     pub name: &'static str,
@@ -472,6 +516,16 @@ pub fn all_tool_schemas() -> Result<Vec<ToolSchema>, GateError> {
             name: "file_write",
             description: "Escribe un archivo dentro de un repositorio permitido, opcionalmente con commit",
             input_schema: schema_to_value::<FileWriteParams>()?,
+        },
+        ToolSchema {
+            name: "ctx_resume",
+            description: "Lee .nemo/STATE.sil y devuelve su hash FNV-1a CAS y resumen de 3 lineas",
+            input_schema: schema_to_value::<CtxResumeParams>()?,
+        },
+        ToolSchema {
+            name: "ctx_checkpoint",
+            description: "Actualiza .nemo/STATE.sil de forma atomica verificando expected_hash FNV-1a CAS",
+            input_schema: schema_to_value::<CtxCheckpointParams>()?,
         },
     ])
 }

@@ -4,31 +4,63 @@ allowed_repos:
   - name: "4ndres30/terapeutas-austral-app-V2.0"
     local_path: "/home/javier-h/Proyectos/terapeutas-austral-app-V2.0"
     auto_merge: false
+    human_gate_paths:
+      - "db/**"
+      - "**/migrations/**"
+      - "**/*rls*"
+      - "**/package.json"
+      - "**/pnpm-lock.yaml"
+    mutually_exclusive_domains:
+      - ["db/", "apps/web-publica/"]
 
   - name: "4ndres30/silicio-hub"
     local_path: "/home/javier-h/Proyectos/silicio-hub"
     auto_merge: false
+
   - name: "4ndres30/nex-gpu-silicon"
     local_path: "/home/javier-h/Proyectos/nex-gpu-silicon"
     auto_merge: false
+
   - name: "4ndres30/sandbox-nemo-test"
     local_path: "/home/javier-h/Proyectos/sandbox-nemo-test"
     auto_merge: true
+
   - name: "4ndres30/terapeutas-australes-suite"
     local_path: "/home/javier-h/Proyectos/terapeutas-australes-suite"
     auto_merge: false
+    human_gate_paths:
+      - "db/**"
+      - "**/migrations/**"
+      - "**/*rls*"
+      - "packages/axir-kernels/**"
+      - "**/package.json"
+      - "**/pnpm-lock.yaml"
+    mutually_exclusive_domains:
+      - ["db/", "apps/web-publica/"]
+
   - name: "4ndres30/ta-silicio"
     local_path: "/home/javier-h/Proyectos/ta-silicio"
     auto_merge: false
+    human_gate_paths:
+      - "db/**"
+      - "**/migrations/**"
+      - "**/*rls*"
+
   - name: "4ndres30/nemo-gate"
     local_path: "/home/javier-h/Proyectos/nemo-gate"
     auto_merge: false
+
   - name: "4ndres30/axir-lang"
     local_path: "/home/javier-h/Proyectos/axir-lang"
     auto_merge: false
+    status: "ARCHIVED"
+    read_only: true
+
   - name: "4ndres30/silicio-v3"
     local_path: "/home/javier-h/Proyectos/silicio-v3"
     auto_merge: false
+    status: "R&D_ISOLATED"
+    read_only: true
 
 auto_merge_limits:
   max_lines: 250
@@ -43,14 +75,5 @@ forbidden_paths:
   - ".github/workflows/**"
   - "**/*.pem"
   - "**/*.key"
-
-human_gate_paths:
-  - "db/**"
-  - "**/migrations/**"
-  - "**/*rls*"
-  - "packages/axir-kernels/**"
-  - "**/package.json"
-  - "**/pnpm-lock.yaml"
-
-mutually_exclusive_domains:
-  - ["db/", "apps/web-publica/"]
+  - ".git/hooks/**"
+  - ".git/config"

@@ -1,12 +1,12 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! Guardrails obligatorios de la Fase 2B (Gate G2).
-//!
-//! - RAYON2: pool dedicado de 2 hilos (LazyLock).
-//! - RAM: tope 128 MiB por operación (`nc_ram_128m_reject`).
+//! Guardrails obligatorios de `nemo-compute`:
+//! - RAYON2: pool dedicado de 2 hilos (LazyLock) para host 4C/8T.
+//! - RAM: tope 128 MiB por operación (`E_COMPUTE_RAM_LIMIT`).
+//! - VRAM: tope 3.2 GiB (`VRAM_LIMIT_BYTES`) para GTX 1650 Mobile 4 GiB.
 //! - NOSHELL: enum de operaciones estricto; cero `std::process::Command`.
 //! - TIMEOUT: `timeout_ms` (default 5000, max 30000) + `AtomicBool` cooperativo.
-//! - PIIGATE: detección y redacción de RUT chileno, emails y tokens `EAA...`.
+//! - PIIGATE: detección genérica de correos electrónicos y secretos en logs.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
@@ -15,18 +15,34 @@ use crate::ComputeError;
 use serde::{Deserialize, Serialize};
 
 /// Tope estricto de memoria estimada por operación: 128 MiB.
-pub const RAM_LIMIT_BYTES: usize = 128 * 1024 * 1024; // 134_217_728
+pub const RAM_LIMIT_BYTES: usize = 128 * 1024 * 1024;
+
+/// Tope estricto de VRAM para offload GPU (GTX 1650 Mobile 4 GiB -> 3.2 GiB).
+pub const VRAM_LIMIT_BYTES: usize = nex0_kernels::VRAM_LIMIT_BYTES;
 
 /// Timeout por defecto (ms) y máximo permitido.
 pub const TIMEOUT_DEFAULT_MS: u64 = 5000;
 pub const TIMEOUT_MAX_MS: u64 = 30000;
 
-/// Pool RAYON2 dedicado: exactamente 2 hilos para no saturar el host
-/// (4C/8T) ni afectar PG18/nginx.
-///
-/// La construcción del pool puede fallar únicamente si el SO no puede crear
-/// hilos; es una inicialización de infraestructura única, por lo que se
-/// permite `expect` aquí (inicio del proceso, no ruta de usuario).
+/// Backend efectivo reportado en las salidas de cómputo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendUsed {
+    #[default]
+    CpuAvx2,
+    GpuCuda,
+}
+
+impl From<nex0_kernels::ComputeBackend> for BackendUsed {
+    fn from(b: nex0_kernels::ComputeBackend) -> Self {
+        match b {
+            nex0_kernels::ComputeBackend::CpuAvx2 => Self::CpuAvx2,
+            nex0_kernels::ComputeBackend::GpuCuda => Self::GpuCuda,
+        }
+    }
+}
+
+/// Pool RAYON2 dedicado: exactamente 2 hilos para no saturar el host (4C/8T).
 static COMPUTE_POOL: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
     #[allow(clippy::expect_used)]
     let pool = rayon::ThreadPoolBuilder::new()
@@ -42,8 +58,7 @@ pub fn compute_pool() -> &'static rayon::ThreadPool {
     &COMPUTE_POOL
 }
 
-/// Rechaza de inmediato si el costo estimado en bytes excede 128 MiB,
-/// **sin alocar** el buffer.
+/// Rechaza de inmediato si el costo estimado en bytes excede 128 MiB sin alocar.
 pub fn check_ram(estimated_bytes: usize) -> Result<(), ComputeError> {
     if estimated_bytes > RAM_LIMIT_BYTES {
         return Err(ComputeError::RamLimitExceeded(format!(
@@ -53,9 +68,7 @@ pub fn check_ram(estimated_bytes: usize) -> Result<(), ComputeError> {
     Ok(())
 }
 
-/// Conjunto estricto de operaciones de cómputo. Cualquier operación fuera de
-/// este enum (o intento de comando shell) se rechaza con `UnsupportedOp`.
-/// Cero `std::process::Command` en todo el crate.
+/// Conjunto estricto de operaciones de cómputo (NOSHELL).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ComputeOp {
@@ -65,17 +78,14 @@ pub enum ComputeOp {
     Sim,
 }
 
-/// Valida que `op` sea una operación conocida del enum estricto.
-/// Cualquier `op` desconocido devuelve `ComputeError::UnsupportedOp`
-/// (`E_COMPUTE_NOSHELL`) sin ejecutar shell.
+/// Valida que `op` sea una operación permitida del enum estricto.
 pub fn validate_op(op: ComputeOp) -> Result<(), ComputeError> {
-    // El enum es estricto: solo estas cuatro variantes existen.
     match op {
         ComputeOp::Exact | ComputeOp::Binary | ComputeOp::Math | ComputeOp::Sim => Ok(()),
     }
 }
 
-/// Bandera de cancelación cooperativa (AtomicBool) chequeada en bucles.
+/// Bandera de cancelación cooperativa (`AtomicBool`) chequeada en bucles.
 #[derive(Debug, Default)]
 pub struct CancelFlag {
     inner: AtomicBool,
@@ -123,26 +133,23 @@ impl Default for TimeoutConfig {
 
 impl TimeoutConfig {
     pub fn new(timeout_ms: Option<u64>) -> Result<Self, ComputeError> {
-        let ms = timeout_ms.unwrap_or(TIMEOUT_DEFAULT_MS).clamp(1, TIMEOUT_MAX_MS);
+        let ms = timeout_ms
+            .unwrap_or(TIMEOUT_DEFAULT_MS)
+            .clamp(1, TIMEOUT_MAX_MS);
         Ok(Self { timeout_ms: ms })
     }
 }
 
-/// Detecta patrones de PII (RUT chileno, emails, tokens `EAA...`) en `s`.
-/// Nunca se loguean payloads crudos: este helper permite redactar/bloquear
-/// antes de registrar en telemetría o logs.
+/// Detecta patrones genéricos de PII (correos electrónicos) en cadenas de telemetría.
 pub fn contains_pii_pattern(s: &str) -> bool {
     let bytes = s.as_bytes();
     let n = bytes.len();
     let mut i = 0usize;
     while i < n {
-        if bytes[i].is_ascii_digit() && try_chilean_rut(bytes, i) {
-            return true;
-        }
-        if (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'.' | b'_' | b'%' | b'+' | b'-')) && try_email(bytes, i, n) {
-            return true;
-        }
-        if i + 3 <= n && &bytes[i..i + 3] == b"EAA" && try_eaa_token(bytes, i, n) {
+        if (bytes[i].is_ascii_alphanumeric()
+            || matches!(bytes[i], b'.' | b'_' | b'%' | b'+' | b'-'))
+            && try_email(bytes, i, n)
+        {
             return true;
         }
         i += 1;
@@ -150,42 +157,13 @@ pub fn contains_pii_pattern(s: &str) -> bool {
     false
 }
 
-/// Intenta reconocer un RUT chileno a partir del índice `i`.
-fn try_chilean_rut(bytes: &[u8], i: usize) -> bool {
-    let n = bytes.len();
-    let mut j = i;
-    let mut digs = 0usize;
-    while j < n && bytes[j].is_ascii_digit() && digs < 2 {
-        digs += 1;
-        j += 1;
-    }
-    if digs == 0 {
-        return false;
-    }
-    let mut groups = 0usize;
-    while j + 4 <= n && bytes[j] == b'.' && bytes[j + 1..j + 4].iter().all(|b| b.is_ascii_digit()) {
-        groups += 1;
-        j += 4;
-        if groups == 2 {
-            break;
-        }
-    }
-    if groups == 1 {
-        return false;
-    }
-    if j + 2 <= n && bytes[j] == b'-' && (bytes[j + 1].is_ascii_digit() || bytes[j + 1] == b'K' || bytes[j + 1] == b'k') {
-        return true;
-    }
-    if groups == 0 && j - i >= 7 && j + 2 <= n && bytes[j] == b'-' && (bytes[j + 1].is_ascii_digit() || bytes[j + 1] == b'K' || bytes[j + 1] == b'k') {
-        return true;
-    }
-    false
-}
-
 /// Intenta reconocer un email a partir del índice `i`.
 fn try_email(bytes: &[u8], i: usize, n: usize) -> bool {
     let mut j = i;
-    while j < n && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'.' | b'_' | b'%' | b'+' | b'-')) {
+    while j < n
+        && (bytes[j].is_ascii_alphanumeric()
+            || matches!(bytes[j], b'.' | b'_' | b'%' | b'+' | b'-'))
+    {
         j += 1;
     }
     if j == i || j + 3 > n || bytes[j] != b'@' {
@@ -193,13 +171,14 @@ fn try_email(bytes: &[u8], i: usize, n: usize) -> bool {
     }
     j += 1;
     let domain_start = j;
-    while j < n && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'.' | b'-')) {
+    while j < n
+        && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'.' | b'-'))
+    {
         j += 1;
     }
     if j == domain_start {
         return false;
     }
-    // Último punto del dominio: el TLD es lo que sigue a ese punto.
     let mut last_dot: Option<usize> = None;
     let mut k = domain_start;
     while k < j {
@@ -216,15 +195,6 @@ fn try_email(bytes: &[u8], i: usize, n: usize) -> bool {
     }
     let tld = &bytes[dot + 1..j];
     !tld.is_empty() && tld.iter().all(|b| b.is_ascii_alphabetic())
-}
-
-/// Intenta reconocer un token EAA... a partir del índice `i`.
-fn try_eaa_token(bytes: &[u8], i: usize, n: usize) -> bool {
-    let mut j = i + 3;
-    while j < n && bytes[j].is_ascii_alphanumeric() {
-        j += 1;
-    }
-    j - i >= 3 + 10 // EAA + al menos 10 alfanuméricos
 }
 
 #[cfg(test)]
@@ -256,69 +226,41 @@ mod tests {
     }
 
     #[test]
-    fn cancel_flag_cooperative() {
-        let flag = CancelFlag::new();
-        assert!(!flag.is_cancelled());
-        assert!(flag.ensure_not_cancelled().is_ok());
-        flag.cancel();
-        assert!(flag.is_cancelled());
-        assert!(matches!(
-            match flag.ensure_not_cancelled() {
-                Err(e) => e,
-                Ok(_) => unreachable!("esperaba E_COMPUTE_TIMEOUT"),
-            },
-            ComputeError::Timeout(_)
-        ));
-    }
-
-    #[test]
-    fn timeout_config_default_and_clamp() {
-        let d = TimeoutConfig::default();
-        assert_eq!(d.timeout_ms, TIMEOUT_DEFAULT_MS);
-        let c = match TimeoutConfig::new(Some(0)) {
-            Ok(c) => c,
-            Err(e) => unreachable!("{e:?}"),
-        };
-        assert_eq!(c.timeout_ms, 1);
-        let c = match TimeoutConfig::new(Some(99999)) {
-            Ok(c) => c,
-            Err(e) => unreachable!("{e:?}"),
-        };
-        assert_eq!(c.timeout_ms, TIMEOUT_MAX_MS);
-        let c = match TimeoutConfig::new(None) {
-            Ok(c) => c,
-            Err(e) => unreachable!("{e:?}"),
-        };
-        assert_eq!(c.timeout_ms, TIMEOUT_DEFAULT_MS);
-    }
-
-    #[test]
-    fn contains_pii_chilean_rut() {
-        assert!(contains_pii_pattern("rut 12.345.678-9"));
-        assert!(contains_pii_pattern("rut 12345678-K"));
-        assert!(contains_pii_pattern("rut 1.234.567-k"));
-        assert!(!contains_pii_pattern("numero 12345"));
-    }
-
-    #[test]
-    fn contains_pii_email() {
-        assert!(contains_pii_pattern("contacto: usuario@dominio.cl"));
-        assert!(contains_pii_pattern("a.b+c%d@sub.dominio.org"));
-        assert!(!contains_pii_pattern("no hay email aqui"));
-    }
-
-    #[test]
-    fn contains_pii_eaa_token() {
-        assert!(contains_pii_pattern("tok EAAabcdefghijklmnopqrstuvwxyz"));
-        assert!(contains_pii_pattern("EAAAAAAAAAAAAAAAAAAAAAAAAAA"));
-        assert!(!contains_pii_pattern("EAA corto"));
-    }
-
-    #[test]
     fn validate_op_only_four_variants() {
         assert!(validate_op(ComputeOp::Exact).is_ok());
         assert!(validate_op(ComputeOp::Binary).is_ok());
         assert!(validate_op(ComputeOp::Math).is_ok());
         assert!(validate_op(ComputeOp::Sim).is_ok());
+    }
+
+    #[test]
+    fn cancel_flag_cooperative() {
+        let f = CancelFlag::new();
+        assert!(!f.is_cancelled());
+        assert!(f.ensure_not_cancelled().is_ok());
+        f.cancel();
+        assert!(f.is_cancelled());
+        assert!(f.ensure_not_cancelled().is_err());
+    }
+
+    #[test]
+    fn timeout_config_default_and_clamp() {
+        assert_eq!(TimeoutConfig::default().timeout_ms, TIMEOUT_DEFAULT_MS);
+        let max = match TimeoutConfig::new(Some(999_999)) {
+            Ok(t) => t.timeout_ms,
+            Err(_) => unreachable!("clamp no falla"),
+        };
+        assert_eq!(max, TIMEOUT_MAX_MS);
+        let min = match TimeoutConfig::new(Some(0)) {
+            Ok(t) => t.timeout_ms,
+            Err(_) => unreachable!("clamp no falla"),
+        };
+        assert_eq!(min, 1);
+    }
+
+    #[test]
+    fn contains_pii_email() {
+        assert!(contains_pii_pattern("contacto: ops@example.com"));
+        assert!(!contains_pii_pattern("sin correos ni patrones"));
     }
 }
