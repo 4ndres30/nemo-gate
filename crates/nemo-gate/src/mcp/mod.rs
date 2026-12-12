@@ -22,6 +22,7 @@ use nemo_core::error::GateError;
 use nemo_core::policy::Policy;
 use nemo_core::RepoIndex;
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -72,6 +73,14 @@ pub struct AppState {
     pub opencode_jobs: Arc<DashMap<String, OpencodeJobStatusResult>>,
     pub index_cache: Arc<DashMap<String, CachedIndex>>,
     pub repo_locks: Arc<DashMap<String, Arc<Mutex<()>>>>,
+    /// job_id del trabajo mutante activo por repo (para REPO_LOCKED).
+    pub opencode_active: Arc<DashMap<String, String>>,
+    /// Proceso hijo de cada trabajo opencode asincrono (para CANCEL).
+    pub opencode_children: Arc<DashMap<String, Arc<Mutex<Option<tokio::process::Child>>>>>,
+    /// Conjunto de job_ids marcados como cancelados.
+    pub opencode_cancelled: Arc<DashMap<String, ()>>,
+    /// Orden de insercion de job_ids para eviccion FIFO (maximo 50, LOGS_LRU50).
+    pub opencode_order: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl AppState {
@@ -82,6 +91,10 @@ impl AppState {
             opencode_jobs: Arc::new(DashMap::new()),
             index_cache: Arc::new(DashMap::new()),
             repo_locks: Arc::new(DashMap::new()),
+            opencode_active: Arc::new(DashMap::new()),
+            opencode_children: Arc::new(DashMap::new()),
+            opencode_cancelled: Arc::new(DashMap::new()),
+            opencode_order: Arc::new(Mutex::new(VecDeque::new())),
         })
     }
 
@@ -147,6 +160,7 @@ impl AppState {
             "run_local_gate" => Some(self.tool_run_local_gate(params).await?),
             "dispatch_opencode" => Some(self.tool_dispatch_opencode(params).await?),
             "opencode_job_status" => Some(self.tool_opencode_job_status(params).await?),
+            "opencode_job_cancel" => Some(self.tool_opencode_job_cancel(params).await?),
             "create_repo" => Some(self.tool_create_repo(params).await?),
             "file_write" => Some(self.tool_file_write(params).await?),
             _ => {
@@ -203,6 +217,7 @@ impl AppState {
             "run_local_gate" => self.tool_run_local_gate(arguments).await,
             "dispatch_opencode" => self.tool_dispatch_opencode(arguments).await,
             "opencode_job_status" => self.tool_opencode_job_status(arguments).await,
+            "opencode_job_cancel" => self.tool_opencode_job_cancel(arguments).await,
             "create_repo" => self.tool_create_repo(arguments).await,
             "file_write" => self.tool_file_write(arguments).await,
             _ => {

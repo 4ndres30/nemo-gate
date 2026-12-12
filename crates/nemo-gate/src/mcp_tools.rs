@@ -261,6 +261,9 @@ pub struct DispatchOpencodeParams {
     pub timeout_secs: u64,
     #[serde(default)]
     pub async_mode: bool,
+    /// Si es true y el gate falla (o toca un forbidden_path), se revierte el working tree.
+    #[serde(default)]
+    pub auto_rollback: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, JsonSchema)]
@@ -300,6 +303,20 @@ pub struct OpencodeJobStatusResult {
     pub effective_timeout_secs: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// Parametros de `opencode_job_cancel`: cancela un trabajo asincrono de opencode.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct OpencodeJobCancelParams {
+    pub job_id: String,
+}
+
+/// Resultado de `opencode_job_cancel`.
+#[derive(Debug, Clone, serde::Serialize, JsonSchema)]
+pub struct OpencodeJobCancelResult {
+    pub job_id: String,
+    pub cancelled: bool,
+    pub status: String,
 }
 
 /// Params de `create_repo`: crea un repositorio local y opcionalmente remoto.
@@ -440,6 +457,11 @@ pub fn all_tool_schemas() -> Result<Vec<ToolSchema>, GateError> {
             name: "opencode_job_status",
             description: "Consulta el estado y salida de un trabajo asincrono de dispatch_opencode",
             input_schema: schema_to_value::<OpencodeJobStatusParams>()?,
+        },
+        ToolSchema {
+            name: "opencode_job_cancel",
+            description: "Cancela un trabajo asincrono de opencode (SIGTERM luego SIGKILL) y libera el lock del repo",
+            input_schema: schema_to_value::<OpencodeJobCancelParams>()?,
         },
         ToolSchema {
             name: "create_repo",

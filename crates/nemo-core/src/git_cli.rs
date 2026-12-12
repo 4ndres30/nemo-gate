@@ -55,6 +55,51 @@ pub fn current_branch(repo: &Path) -> Result<String, GateError> {
     run_git(repo, &["branch", "--show-current"])
 }
 
+/// Devuelve el SHA de HEAD (`git rev-parse HEAD`) para auditoria de base.
+pub fn git_rev_parse_head(repo: &Path) -> Result<String, GateError> {
+    run_git(repo, &["rev-parse", "HEAD"])
+}
+
+/// Revierte el working tree a HEAD (`git reset --hard HEAD`).
+pub fn git_reset_hard(repo: &Path) -> Result<(), GateError> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo.display().to_string())
+        .args(["reset", "--hard", "HEAD"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|error| GateError::GitExec(format!("no se pudo ejecutar git reset: {error}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let code = output.status.code().unwrap_or(-1);
+        return Err(GateError::GitExec(format!(
+            "git reset fallo (codigo {code}): {stderr}"
+        )));
+    }
+    Ok(())
+}
+
+/// Elimina archivos no trackeados (`git clean -fd`).
+pub fn git_clean_fd(repo: &Path) -> Result<(), GateError> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo.display().to_string())
+        .args(["clean", "-fd"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|error| GateError::GitExec(format!("no se pudo ejecutar git clean: {error}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let code = output.status.code().unwrap_or(-1);
+        return Err(GateError::GitExec(format!(
+            "git clean fallo (codigo {code}): {stderr}"
+        )));
+    }
+    Ok(())
+}
+
 pub fn list_worktrees(repo: &Path) -> Result<Vec<String>, GateError> {
     let output = run_git(repo, &["worktree", "list", "--porcelain"])?;
     let mut paths = Vec::new();

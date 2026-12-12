@@ -451,7 +451,9 @@ mod tests {
 
     fn write_policy(dir: &std::path::Path, content: &str) -> std::path::PathBuf {
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = dir.join(format!("policy-{n}.yaml"));
+        let subdir = dir.join(format!("nemo-policy-{n}"));
+        require_ok(std::fs::create_dir_all(&subdir));
+        let path = subdir.join("policy.yaml");
         require_ok(std::fs::write(&path, content));
         path
     }

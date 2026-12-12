@@ -9,9 +9,49 @@ use crate::mcp_tools::{
 use nemo_core::error::GateError;
 use nemo_core::git_cli;
 use nemo_core::types::{AuditSnapshot, GateMask, PrNumber, RepoSlug, Sha40, Verdict};
+use serde::Deserialize;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
+
+/// Entrada de un comando allowlisted en `.nemo/gates.yaml`.
+/// Acepta tanto `nombre: [argv...]` como `nombre: { argv: [...] }`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum GateEntry {
+    Argv(Vec<String>),
+    Def { argv: Vec<String> },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GatesFile {
+    gates: HashMap<String, GateEntry>,
+}
+
+/// Carga `.nemo/gates.yaml` del repositorio destino y devuelve
+/// `nombre_de_puerta -> argv`. Si el archivo no existe, devuelve un mapa vacio
+/// para que el caller use el fallback de puertas hardcodeadas.
+pub(crate) fn load_gate_commands(
+    repo_root: &Path,
+) -> Result<HashMap<String, Vec<String>>, GateError> {
+    let path = repo_root.join(".nemo/gates.yaml");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(_) => return Ok(HashMap::new()),
+    };
+    let file: GatesFile = serde_yml::from_str(&text).map_err(|error| {
+        GateError::PolicyDenied(format!("gates.yaml invalido: {error}"))
+    })?;
+    let mut out = HashMap::new();
+    for (name, entry) in file.gates {
+        let argv = match entry {
+            GateEntry::Argv(argv) => argv,
+            GateEntry::Def { argv } => argv,
+        };
+        out.insert(name, argv);
+    }
+    Ok(out)
+}
 
 impl AppState {
     pub(super) async fn tool_repo_status(&self, params: Value) -> Result<Value, GateError> {

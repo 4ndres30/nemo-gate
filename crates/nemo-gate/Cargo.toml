@@ -19,6 +19,7 @@ base64 = "0.23"
 hex = "0.4"
 sha2 = "0.10"
 once_cell = "1"
+serde_yml = "0.0.13"
 
 [lib]
 path = "src/lib.rs"

@@ -24,6 +24,8 @@ pub enum GateError {
     GithubApi(String),
     #[error("E_GIT_EXEC: {0}")]
     GitExec(String),
+    #[error("E_REPO_LOCKED: {0}")]
+    RepoLocked(String),
 }
 
 impl GateError {
@@ -37,6 +39,7 @@ impl GateError {
             GateError::HumanGate(_) => "E_HUMAN_GATE",
             GateError::GithubApi(_) => "E_GITHUB_API",
             GateError::GitExec(_) => "E_GIT_EXEC",
+            GateError::RepoLocked(_) => "E_REPO_LOCKED",
         }
     }
 }
