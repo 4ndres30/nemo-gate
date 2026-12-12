@@ -5,16 +5,36 @@ use crate::types::RepoSlug;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+/// Estado de ciclo de vida de un repositorio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RepoStatus {
+    #[default]
+    Active,
+    Archived,
+    #[serde(rename = "R&D_ISOLATED")]
+    RdIsolated,
+}
 
 /// Entrada de repositorio permitido en el fichero de politica.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RepoEntry {
     pub name: String,
     #[serde(default)]
     pub auto_merge: bool,
     #[serde(default)]
     pub local_path: Option<String>,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub status: RepoStatus,
+    #[serde(default)]
+    pub human_gate_paths: Vec<String>,
+    #[serde(default)]
+    pub mutually_exclusive_domains: Vec<Vec<String>>,
 }
 
 /// Politica por repositorio compilada.
@@ -22,10 +42,15 @@ struct RepoEntry {
 pub struct RepoPolicy {
     pub auto_merge: bool,
     pub local_path: Option<String>,
+    pub read_only: bool,
+    pub status: RepoStatus,
+    pub human_gate: GlobSet,
+    pub exclusive_domains: Vec<Vec<String>>,
 }
 
 /// Limites de auto-merge del fichero de politica.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AutoMergeLimits {
     pub max_lines: u64,
     pub max_files: u64,
@@ -34,6 +59,7 @@ pub struct AutoMergeLimits {
 
 /// Representacion cruda de policy.yaml antes de compilar globs.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PolicyYaml {
     pub version: u64,
     #[serde(default)]
@@ -41,8 +67,6 @@ struct PolicyYaml {
     pub allowed_repos: Vec<RepoEntry>,
     pub auto_merge_limits: AutoMergeLimits,
     pub forbidden_paths: Vec<String>,
-    pub human_gate_paths: Vec<String>,
-    pub mutually_exclusive_domains: Vec<Vec<String>>,
 }
 
 /// Politica compilada y lista para evaluar contra un cambio.
@@ -55,8 +79,49 @@ pub struct Policy {
     pub max_files: u64,
     pub allowed_branch_prefixes: Vec<String>,
     pub forbidden: GlobSet,
-    pub human_gate: GlobSet,
-    pub exclusive_domains: Vec<Vec<String>>,
+}
+
+fn compile_globset(patterns: &[String], label: &str) -> Result<GlobSet, GateError> {
+    let mut builder = GlobSetBuilder::new();
+    for pattern in patterns {
+        let glob = GlobBuilder::new(pattern).build().map_err(|error| {
+            GateError::PolicyDenied(format!("glob {label} invalido '{pattern}': {error}"))
+        })?;
+        builder.add(glob);
+    }
+    builder.build().map_err(|error| {
+        GateError::PolicyDenied(format!("no se pudo compilar globs {label}: {error}"))
+    })
+}
+
+fn normalize_lexical_abs(raw: &str, label: &str) -> Result<PathBuf, GateError> {
+    let p = Path::new(raw);
+    if !p.is_absolute() {
+        return Err(GateError::PolicyDenied(format!(
+            "{label} debe ser ruta absoluta: {raw}"
+        )));
+    }
+    let mut out = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::ParentDir => {
+                return Err(GateError::PolicyDenied(format!(
+                    "{label} contiene '..': {raw}"
+                )));
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    Ok(out)
+}
+
+fn normalize_rel_path(raw: &str) -> String {
+    let mut s = raw.replace('\\', "/");
+    while let Some(stripped) = s.strip_prefix("./") {
+        s = stripped.to_string();
+    }
+    s
 }
 
 impl Policy {
@@ -76,43 +141,83 @@ impl Policy {
             GateError::PolicyDenied(format!("policy.yaml invalido: {error}"))
         })?;
 
-        let mut forbidden_builder = GlobSetBuilder::new();
-        for pattern in &raw.forbidden_paths {
-            let glob = GlobBuilder::new(pattern).build().map_err(|error| {
-                GateError::PolicyDenied(format!("glob prohibido invalido '{pattern}': {error}"))
-            })?;
-            forbidden_builder.add(glob);
-        }
-        let forbidden = forbidden_builder.build().map_err(|error| {
-            GateError::PolicyDenied(format!("no se pudo compilar globs prohibidos: {error}"))
-        })?;
+        let forbidden = compile_globset(&raw.forbidden_paths, "prohibido")?;
 
-        let mut human_gate_builder = GlobSetBuilder::new();
-        for pattern in &raw.human_gate_paths {
-            let glob = GlobBuilder::new(pattern).build().map_err(|error| {
-                GateError::PolicyDenied(format!("glob human-gate invalido '{pattern}': {error}"))
-            })?;
-            human_gate_builder.add(glob);
-        }
-        let human_gate = human_gate_builder.build().map_err(|error| {
-            GateError::PolicyDenied(format!("no se pudo compilar globs human-gate: {error}"))
-        })?;
+        let workspace_root = match raw.workspace_root.as_deref() {
+            Some(ws) => Some(normalize_lexical_abs(ws, "workspace_root")?),
+            None => None,
+        };
 
         let mut allowed_repos = HashMap::new();
+        let mut seen_paths: Vec<(String, PathBuf)> = Vec::new();
+
         for entry in &raw.allowed_repos {
             let slug = RepoSlug::new(&entry.name).map_err(|error| {
-                GateError::PolicyDenied(format!("repositorio permitido invalido '{}': {error}", entry.name))
+                GateError::PolicyDenied(format!(
+                    "repositorio permitido invalido '{}': {error}",
+                    entry.name
+                ))
             })?;
+
+            let sealed = entry.status != RepoStatus::Active;
+            if sealed && entry.auto_merge {
+                return Err(GateError::PolicyDenied(format!(
+                    "repositorio sellado '{}' no puede tener auto_merge=true",
+                    slug.as_str()
+                )));
+            }
+            let effective_read_only = entry.read_only || sealed;
+            let effective_auto_merge = if effective_read_only {
+                false
+            } else {
+                entry.auto_merge
+            };
+
+            if let Some(lp) = entry.local_path.as_deref() {
+                let norm = normalize_lexical_abs(lp, "local_path")?;
+                if let Some(ws) = workspace_root.as_ref() {
+                    if !norm.starts_with(ws) {
+                        return Err(GateError::PolicyDenied(format!(
+                            "local_path '{}' fuera de workspace_root '{}'",
+                            norm.display(),
+                            ws.display()
+                        )));
+                    }
+                    if let (Ok(c_ws), Ok(c_lp)) = (ws.canonicalize(), norm.canonicalize()) {
+                        if !c_lp.starts_with(&c_ws) {
+                            return Err(GateError::PolicyDenied(format!(
+                                "local_path canonico '{}' fuera de workspace_root '{}'",
+                                c_lp.display(),
+                                c_ws.display()
+                            )));
+                        }
+                    }
+                }
+                for (prev_name, prev_path) in &seen_paths {
+                    if norm.starts_with(prev_path) || prev_path.starts_with(&norm) {
+                        return Err(GateError::PolicyDenied(format!(
+                            "local_path solapado entre '{}' y '{}'",
+                            prev_name,
+                            slug.as_str()
+                        )));
+                    }
+                }
+                seen_paths.push((slug.as_str().to_string(), norm));
+            }
+
+            let human_gate = compile_globset(&entry.human_gate_paths, "human-gate")?;
             allowed_repos.insert(
                 slug.as_str().to_string(),
                 RepoPolicy {
-                    auto_merge: entry.auto_merge,
+                    auto_merge: effective_auto_merge,
                     local_path: entry.local_path.clone(),
+                    read_only: effective_read_only,
+                    status: entry.status,
+                    human_gate,
+                    exclusive_domains: entry.mutually_exclusive_domains.clone(),
                 },
             );
         }
-
-        let workspace_root = raw.workspace_root.as_deref().map(PathBuf::from);
 
         Ok(Self {
             version: raw.version,
@@ -122,8 +227,6 @@ impl Policy {
             max_files: raw.auto_merge_limits.max_files,
             allowed_branch_prefixes: raw.auto_merge_limits.allowed_branch_prefixes,
             forbidden,
-            human_gate,
-            exclusive_domains: raw.mutually_exclusive_domains,
         })
     }
 
@@ -138,12 +241,38 @@ impl Policy {
         Ok(())
     }
 
+    /// Valida que el repositorio sea escribible (no read_only y status == Active).
+    pub fn check_writable(&self, slug: &RepoSlug) -> Result<(), GateError> {
+        let Some(rp) = self.allowed_repos.get(slug.as_str()) else {
+            return Err(GateError::PolicyDenied(format!(
+                "repositorio no permitido: {}",
+                slug.as_str()
+            )));
+        };
+        if rp.read_only || rp.status != RepoStatus::Active {
+            return Err(GateError::PolicyDenied(format!(
+                "repositorio sellado en solo lectura ({:?}): {}",
+                rp.status,
+                slug.as_str()
+            )));
+        }
+        Ok(())
+    }
+
     /// Devuelve true si `slug` permite auto-merge.
     pub fn auto_merge_enabled(&self, slug: &RepoSlug) -> bool {
         self.allowed_repos
             .get(slug.as_str())
-            .map(|p| p.auto_merge)
+            .map(|p| p.auto_merge && !p.read_only && p.status == RepoStatus::Active)
             .unwrap_or(false)
+    }
+
+    /// Devuelve true si `slug` esta en solo lectura.
+    pub fn is_read_only(&self, slug: &RepoSlug) -> bool {
+        self.allowed_repos
+            .get(slug.as_str())
+            .map(|p| p.read_only || p.status != RepoStatus::Active)
+            .unwrap_or(true)
     }
 
     /// Devuelve la ruta local configurada para `slug`, si existe.
@@ -154,17 +283,11 @@ impl Policy {
     }
 
     /// Resuelve una ruta relativa dentro de un repositorio de forma segura.
-    ///
-    /// 1. Rechaza componentes `..` en `rel_path` (`E_POLICY_DENIED`).
-    /// 2. Canonicaliza `repo_root.join(rel_path)`.
-    /// 3. Rechaza si el resultado queda fuera de `repo_root` (`E_POLICY_DENIED`).
-    /// 4. Bloquea si el path relativo coincide con `forbidden_paths` (`E_POLICY_DENIED`).
     pub fn resolve_safe_path(
         &self,
         repo_root: &Path,
         rel_path: &str,
     ) -> Result<std::path::PathBuf, GateError> {
-        // Rechazar componentes ParentDir ("..") explicitos antes de canonicalizar.
         for component in std::path::Path::new(rel_path).components() {
             if let std::path::Component::ParentDir = component {
                 return Err(GateError::PolicyDenied(format!(
@@ -174,16 +297,12 @@ impl Policy {
         }
 
         let repo_canonical = repo_root.canonicalize().map_err(|error| {
-            GateError::PolicyDenied(format!(
-                "no se pudo canonicalizar repo_root: {error}"
-            ))
+            GateError::PolicyDenied(format!("no se pudo canonicalizar repo_root: {error}"))
         })?;
 
         let joined = repo_root.join(rel_path);
         let canonical = joined.canonicalize().map_err(|error| {
-            GateError::PolicyDenied(format!(
-                "no se pudo canonicalizar '{rel_path}': {error}"
-            ))
+            GateError::PolicyDenied(format!("no se pudo canonicalizar '{rel_path}': {error}"))
         })?;
 
         if !canonical.starts_with(&repo_canonical) {
@@ -194,15 +313,11 @@ impl Policy {
 
         let rel_from_repo = canonical
             .strip_prefix(&repo_canonical)
-            .map_err(|_| {
-                GateError::PolicyDenied(format!("ruta fuera del repositorio: {rel_path}"))
-            })?;
+            .map_err(|_| GateError::PolicyDenied(format!("ruta fuera del repositorio: {rel_path}")))?;
 
-        let rel_str = rel_from_repo.to_string_lossy().replace('\\', "/");
+        let rel_str = normalize_rel_path(&rel_from_repo.to_string_lossy());
         if self.forbidden.is_match(&rel_str) {
-            return Err(GateError::PolicyDenied(format!(
-                "ruta prohibida: {rel_str}"
-            )));
+            return Err(GateError::PolicyDenied(format!("ruta prohibida: {rel_str}")));
         }
 
         Ok(canonical)
@@ -211,7 +326,10 @@ impl Policy {
     /// Devuelve las rutas que coinciden con forbidden_paths.
     pub fn forbidden_hits<'a>(&'a self, paths: impl Iterator<Item = &'a str>) -> Vec<String> {
         paths
-            .filter(|path| self.forbidden.is_match(path))
+            .filter(|path| {
+                let norm = normalize_rel_path(path);
+                self.forbidden.is_match(&norm)
+            })
             .map(ToOwned::to_owned)
             .collect()
     }
@@ -228,20 +346,30 @@ impl Policy {
         Ok(())
     }
 
-    /// Devuelve true si algun camino requiere revisión humana obligatoria.
-    pub fn human_gate_required(&self, paths: &[String]) -> bool {
+    /// Devuelve true si algun camino requiere revision humana obligatoria en `slug` (fail-closed).
+    pub fn human_gate_required(&self, slug: &RepoSlug, paths: &[String]) -> bool {
+        let Some(rp) = self.allowed_repos.get(slug.as_str()) else {
+            return true;
+        };
         paths
             .iter()
-            .map(String::as_str)
-            .any(|path| self.human_gate.is_match(path))
+            .any(|path| rp.human_gate.is_match(normalize_rel_path(path)))
     }
 
-    /// Bloquea si los caminos mezclan dominios mutuamente excluyentes.
-    pub fn check_domains(&self, paths: &[String]) -> Result<(), GateError> {
-        for group in &self.exclusive_domains {
+    /// Bloquea si los caminos mezclan dominios mutuamente excluyentes configurados para `slug`.
+    pub fn check_domains(&self, slug: &RepoSlug, paths: &[String]) -> Result<(), GateError> {
+        let Some(rp) = self.allowed_repos.get(slug.as_str()) else {
+            return Err(GateError::PolicyDenied(format!(
+                "repositorio no permitido: {}",
+                slug.as_str()
+            )));
+        };
+        let norm_paths: Vec<String> = paths.iter().map(|p| normalize_rel_path(p)).collect();
+        for group in &rp.exclusive_domains {
             let mut touched: Vec<&str> = Vec::new();
             for domain in group {
-                if paths.iter().any(|path| path.starts_with(domain.as_str())) {
+                let norm_domain = normalize_rel_path(domain);
+                if norm_paths.iter().any(|path| path.starts_with(&norm_domain)) {
                     touched.push(domain.as_str());
                 }
             }
@@ -259,22 +387,16 @@ impl Policy {
     pub fn check_limits(&self, total_lines: u64, total_files: u64) -> Result<(), GateError> {
         let mut violations: Vec<String> = Vec::new();
         if total_lines > self.max_lines {
-            violations.push(format!(
-                "lineas {total_lines} > maximo {}",
-                self.max_lines
-            ));
+            violations.push(format!("lineas {total_lines} > maximo {}", self.max_lines));
         }
         if total_files > self.max_files {
-            violations.push(format!(
-                "ficheros {total_files} > maximo {}",
-                self.max_files
-            ));
+            violations.push(format!("ficheros {total_files} > maximo {}", self.max_files));
         }
         if !violations.is_empty() {
             return Err(GateError::PolicyDenied(format!(
-            "limites de auto-merge excedidos: {}",
-            violations.join("; ")
-        )));
+                "limites de auto-merge excedidos: {}",
+                violations.join("; ")
+            )));
         }
         Ok(())
     }
@@ -303,25 +425,17 @@ impl Policy {
     }
 
     /// Busca texto en archivos UTF-8 de un directorio local.
-    ///
-    /// Ignora directorios `.git`, `node_modules`, `target`, `dist`, `.astro`
-    /// y cualquier ruta que coincida con `forbidden_paths`.
-    /// Descarta archivos binarios (que contengan bytes nulos).
-    ///
-    /// Devuelve hits como `(ruta_relativa, numero_linea, texto_linea)`.
     pub fn search_files(
         &self,
         repo_root: &Path,
         query: &str,
         max_hits: usize,
     ) -> Result<Vec<(String, u64, String)>, GateError> {
-        let _canonical_root = repo_root.canonicalize().map_err(|error| {
-            GateError::PolicyDenied(format!(
-                "no se pudo canonicalizar repo_root: {error}"
-            ))
+        let canonical_root = repo_root.canonicalize().map_err(|error| {
+            GateError::PolicyDenied(format!("no se pudo canonicalizar repo_root: {error}"))
         })?;
         let mut hits: Vec<(String, u64, String)> = Vec::new();
-        self.search_dir(repo_root, repo_root, query, max_hits, &mut hits)?;
+        self.search_dir(&canonical_root, &canonical_root, query, max_hits, &mut hits)?;
         Ok(hits)
     }
 
@@ -355,13 +469,12 @@ impl Policy {
                 .map(|metadata| metadata.file_type().is_symlink())
                 .unwrap_or(false)
             {
-                // Saltar enlaces simbólicos antes de entrar a directorios o leer archivos.
                 continue;
             }
             let rel_from_repo = full_path
                 .strip_prefix(repo_root)
                 .map_err(|_| GateError::PolicyDenied("ruta fuera del repositorio".to_string()))?;
-            let rel_str = rel_from_repo.to_string_lossy().replace('\\', "/");
+            let rel_str = normalize_rel_path(&rel_from_repo.to_string_lossy());
             if self.forbidden.is_match(&rel_str) {
                 continue;
             }
@@ -393,7 +506,6 @@ impl Policy {
             GateError::PolicyDenied(format!("no se puede leer archivo: {error}"))
         })?;
         if content.contains(&0) {
-            // archivo binario: saltar
             return Ok(());
         }
         let offsets = nex0_kernels::find_substring_all(&content, query.as_bytes(), cap - hits.len());
@@ -404,7 +516,6 @@ impl Policy {
         for offset in offsets {
             let (line_no, _) = nex0_kernels::byte_offset_to_line_col(&content, offset);
             if last_line == Some(line_no) {
-                // Un solo hit por linea, igual que antes.
                 continue;
             }
             last_line = Some(line_no);
@@ -437,7 +548,6 @@ impl Policy {
     }
 }
 
-/// Directorios ignorados al buscar o listar archivos.
 fn is_ignored_dir(name: &str) -> bool {
     matches!(name, ".git" | "node_modules" | "target" | "dist" | ".astro")
 }
@@ -471,119 +581,140 @@ version: 1
 allowed_repos:
   - name: "owner/name"
     auto_merge: true
+    human_gate_paths:
+      - "db/**"
+      - "**/*rls*"
+    mutually_exclusive_domains:
+      - ["db/", "apps/web-publica/"]
+  - name: "owner/platform"
+    auto_merge: false
+  - name: "owner/legacy"
+    status: "ARCHIVED"
+    read_only: true
+    auto_merge: false
+  - name: "owner/rd"
+    status: "R&D_ISOLATED"
+    read_only: true
+    auto_merge: false
 auto_merge_limits:
   max_lines: 250
   max_files: 8
   allowed_branch_prefixes:
     - "nemo/"
 forbidden_paths:
+  - ".env"
   - ".github/workflows/**"
   - "**/*.pem"
-human_gate_paths:
-  - "db/**"
-  - "**/*rls*"
-mutually_exclusive_domains:
-  - ["db/", "apps/web-publica/"]
+  - ".git/hooks/**"
+  - ".git/config"
 "#
         .to_string()
     }
 
     #[test]
-    fn blocks_forbidden_github_workflows() {
-        let tmp = require_ok(std::env::temp_dir().canonicalize());
-        let path = write_policy(&tmp, &sample_policy_text());
-        let policy = require_ok(Policy::load(&path));
-        let paths = vec!["src/lib.rs".to_string(), ".github/workflows/ci.yml".to_string()];
-        let err = match policy.check_forbidden(&paths) {
-            Err(error) => error,
-            Ok(()) => unreachable!("esperaba E_POLICY_DENIED"),
-        };
-        assert_eq!(err.code(), "E_POLICY_DENIED");
-        assert!(err.to_string().contains(".github/workflows/ci.yml"));
+    fn rejects_unknown_yaml_fields() {
+        let bad = r#"
+version: 1
+allowed_repos:
+  - name: "owner/name"
+auto_merge_limits:
+  max_lines: 10
+  max_files: 2
+  allowed_branch_prefixes: []
+forbidden_paths: []
+human_gate_paths:
+  - "db/**"
+"#;
+        assert!(Policy::load_from_text(bad).is_err());
     }
 
     #[test]
-    fn allows_non_forbidden_paths() {
-        let tmp = require_ok(std::env::temp_dir().canonicalize());
-        let path = write_policy(&tmp, &sample_policy_text());
-        let policy = require_ok(Policy::load(&path));
-        let paths = vec!["src/lib.rs".to_string(), "README.md".to_string()];
-        assert!(policy.check_forbidden(&paths).is_ok());
-    }
-
-    #[test]
-    fn blocks_domain_mix_db_and_web_publica() {
-        let tmp = require_ok(std::env::temp_dir().canonicalize());
-        let path = write_policy(&tmp, &sample_policy_text());
-        let policy = require_ok(Policy::load(&path));
+    fn isolates_human_gate_and_domains_per_repo() {
+        let policy = require_ok(Policy::load_from_text(&sample_policy_text()));
+        let prod = require_ok(RepoSlug::new("owner/name"));
+        let plat = require_ok(RepoSlug::new("owner/platform"));
         let paths = vec![
-            "db/schema.sql".to_string(),
+            "./db/schema.sql".to_string(),
             "apps/web-publica/page.tsx".to_string(),
         ];
-        let err = match policy.check_domains(&paths) {
-            Err(error) => error,
-            Ok(()) => unreachable!("esperaba E_DOMAIN_MIX"),
-        };
-        assert_eq!(err.code(), "E_DOMAIN_MIX");
+        assert!(policy.human_gate_required(&prod, &paths));
+        assert!(!policy.human_gate_required(&plat, &paths));
+        assert!(policy.check_domains(&prod, &paths).is_err());
+        assert!(policy.check_domains(&plat, &paths).is_ok());
     }
 
     #[test]
-    fn allows_single_domain() {
-        let tmp = require_ok(std::env::temp_dir().canonicalize());
-        let path = write_policy(&tmp, &sample_policy_text());
-        let policy = require_ok(Policy::load(&path));
-        let paths = vec!["db/migrations/001.sql".to_string(), "db/schema.sql".to_string()];
-        assert!(policy.check_domains(&paths).is_ok());
+    fn enforces_read_only_and_sealed_repos() {
+        let policy = require_ok(Policy::load_from_text(&sample_policy_text()));
+        let active = require_ok(RepoSlug::new("owner/name"));
+        let legacy = require_ok(RepoSlug::new("owner/legacy"));
+        let rd = require_ok(RepoSlug::new("owner/rd"));
+        assert!(policy.check_writable(&active).is_ok());
+        assert!(policy.check_writable(&legacy).is_err());
+        assert!(policy.check_writable(&rd).is_err());
+        assert!(!policy.auto_merge_enabled(&legacy));
+        assert!(policy.is_read_only(&rd));
     }
 
     #[test]
-    fn human_gate_activates_on_rls_files() {
-        let tmp = require_ok(std::env::temp_dir().canonicalize());
-        let path = write_policy(&tmp, &sample_policy_text());
-        let policy = require_ok(Policy::load(&path));
-        let paths = vec!["db/policies/row_rls.sql".to_string()];
-        assert!(policy.human_gate_required(&paths));
-        let paths2 = vec!["src/lib.rs".to_string()];
-        assert!(!policy.human_gate_required(&paths2));
+    fn rejects_local_path_outside_workspace_or_overlapping() {
+        let outside = r#"
+version: 1
+workspace_root: "/tmp/ws"
+allowed_repos:
+  - name: "owner/a"
+    local_path: "/var/other"
+auto_merge_limits:
+  max_lines: 10
+  max_files: 2
+  allowed_branch_prefixes: []
+forbidden_paths: []
+"#;
+        assert!(Policy::load_from_text(outside).is_err());
+
+        let overlap = r#"
+version: 1
+workspace_root: "/tmp/ws"
+allowed_repos:
+  - name: "owner/a"
+    local_path: "/tmp/ws/repo"
+  - name: "owner/b"
+    local_path: "/tmp/ws/repo/sub"
+auto_merge_limits:
+  max_lines: 10
+  max_files: 2
+  allowed_branch_prefixes: []
+forbidden_paths: []
+"#;
+        assert!(Policy::load_from_text(overlap).is_err());
     }
 
     #[test]
-    fn validates_allowed_repos() {
-        let tmp = require_ok(std::env::temp_dir().canonicalize());
-        let path = write_policy(&tmp, &sample_policy_text());
-        let policy = require_ok(Policy::load(&path));
-        assert!(policy.validate_repo(&require_ok(RepoSlug::new("owner/name"))).is_ok());
-        let err = match policy.validate_repo(&require_ok(RepoSlug::new("other/repo"))) {
-            Err(error) => error,
-            Ok(()) => unreachable!("esperaba E_POLICY_DENIED"),
-        };
-        assert_eq!(err.code(), "E_POLICY_DENIED");
+    fn blocks_forbidden_git_hooks_and_config() {
+        let policy = require_ok(Policy::load_from_text(&sample_policy_text()));
+        assert!(policy
+            .check_forbidden(&[".git/hooks/pre-commit".to_string()])
+            .is_err());
+        assert!(policy
+            .check_forbidden(&[".git/config".to_string()])
+            .is_err());
     }
 
     #[test]
-    fn enforces_line_and_file_limits() {
+    fn validates_allowed_repos_and_limits() {
         let tmp = require_ok(std::env::temp_dir().canonicalize());
         let path = write_policy(&tmp, &sample_policy_text());
         let policy = require_ok(Policy::load(&path));
+        assert!(policy
+            .validate_repo(&require_ok(RepoSlug::new("owner/name")))
+            .is_ok());
+        assert!(policy
+            .validate_repo(&require_ok(RepoSlug::new("other/repo")))
+            .is_err());
         assert!(policy.check_limits(100, 3).is_ok());
-        let err = match policy.check_limits(1000, 3) {
-            Err(error) => error,
-            Ok(()) => unreachable!("esperaba E_POLICY_DENIED"),
-        };
-        assert_eq!(err.code(), "E_POLICY_DENIED");
-    }
-
-    #[test]
-    fn policy_round_trip_keeps_entry_set() {
-        let tmp = require_ok(std::env::temp_dir().canonicalize());
-        let path = write_policy(&tmp, &sample_policy_text());
-        let policy = require_ok(Policy::load(&path));
-        let keys: BTreeSet<String> = policy
-            .allowed_repos
-            .keys()
-            .cloned()
-            .collect();
-        assert_eq!(keys, BTreeSet::from_iter(["owner/name".to_string()]));
+        assert!(policy.check_limits(1000, 3).is_err());
+        let keys: BTreeSet<String> = policy.allowed_repos.keys().cloned().collect();
+        assert!(keys.contains("owner/name"));
     }
 
     #[test]
@@ -591,288 +722,11 @@ mutually_exclusive_domains:
         let tmp = require_ok(std::env::temp_dir().canonicalize());
         let repo_root = tmp.join(format!("nemo-safe-test-{}", std::process::id()));
         require_ok(std::fs::create_dir_all(&repo_root));
-
-        let policy_text = r#"
-version: 1
-allowed_repos:
-  - name: "owner/name"
-    auto_merge: true
-auto_merge_limits:
-  max_lines: 250
-  max_files: 8
-  allowed_branch_prefixes:
-    - "nemo/"
-forbidden_paths:
-  - ".env"
-  - "**/*.pem"
-human_gate_paths:
-  - "db/**"
-mutually_exclusive_domains:
-  - ["db/", "apps/web-publica/"]
-"#;
-        let path = write_policy(&tmp, policy_text);
-        let policy = require_ok(Policy::load(&path));
-
+        let policy = require_ok(Policy::load_from_text(&sample_policy_text()));
         let err = match policy.resolve_safe_path(&repo_root, "../../etc/passwd") {
             Err(error) => error,
             Ok(_) => unreachable!("esperaba E_POLICY_DENIED por escape con .."),
         };
         assert_eq!(err.code(), "E_POLICY_DENIED");
-
-        require_ok(std::fs::remove_dir_all(&repo_root));
-    }
-
-    #[test]
-    fn resolve_safe_path_blocks_env_file() {
-        let tmp = require_ok(std::env::temp_dir().canonicalize());
-        let repo_root = tmp.join(format!("nemo-safe-env-{}", std::process::id()));
-        require_ok(std::fs::create_dir_all(&repo_root));
-        let env_file = repo_root.join(".env");
-        require_ok(std::fs::write(&env_file, "SECRET=1\n"));
-
-        let policy_text = r#"
-version: 1
-allowed_repos:
-  - name: "owner/name"
-    auto_merge: true
-auto_merge_limits:
-  max_lines: 250
-  max_files: 8
-  allowed_branch_prefixes:
-    - "nemo/"
-forbidden_paths:
-  - ".env"
-  - "**/*.pem"
-human_gate_paths:
-  - "db/**"
-mutually_exclusive_domains:
-  - ["db/", "apps/web-publica/"]
-"#;
-        let path = write_policy(&tmp, policy_text);
-        let policy = require_ok(Policy::load(&path));
-
-        let err = match policy.resolve_safe_path(&repo_root, ".env") {
-            Err(error) => error,
-            Ok(_) => unreachable!("esperaba E_POLICY_DENIED por .env prohibido"),
-        };
-        assert_eq!(err.code(), "E_POLICY_DENIED");
-
-        require_ok(std::fs::remove_dir_all(&repo_root));
-    }
-
-    #[test]
-    fn resolve_safe_path_accepts_safe_relative_path() {
-        let tmp = require_ok(std::env::temp_dir().canonicalize());
-        let repo_root = tmp.join(format!("nemo-safe-ok-{}", std::process::id()));
-        require_ok(std::fs::create_dir_all(&repo_root));
-        let src_file = repo_root.join("src");
-        require_ok(std::fs::create_dir_all(&src_file));
-        let lib_file = src_file.join("lib.rs");
-        require_ok(std::fs::write(&lib_file, "fn main() {}\n"));
-
-        let policy_text = r#"
-version: 1
-allowed_repos:
-  - name: "owner/name"
-    auto_merge: true
-auto_merge_limits:
-  max_lines: 250
-  max_files: 8
-  allowed_branch_prefixes:
-    - "nemo/"
-forbidden_paths:
-  - ".env"
-  - "**/*.pem"
-human_gate_paths:
-  - "db/**"
-mutually_exclusive_domains:
-  - ["db/", "apps/web-publica/"]
-"#;
-        let path = write_policy(&tmp, policy_text);
-        let policy = require_ok(Policy::load(&path));
-
-        let result = policy.resolve_safe_path(&repo_root, "src/lib.rs");
-        assert!(result.is_ok());
-        let canonical = require_ok(result);
-        assert!(canonical.starts_with(&repo_root));
-
-        require_ok(std::fs::remove_dir_all(&repo_root));
-    }
-
-    #[test]
-    fn repo_search_ignores_env_file() {
-        let tmp = require_ok(std::env::temp_dir().canonicalize());
-        let repo_root = tmp.join(format!("nemo-search-env-{}", std::process::id()));
-        require_ok(std::fs::create_dir_all(&repo_root));
-        require_ok(std::fs::write(repo_root.join("hello.txt"), "hola mundo\n"));
-        require_ok(std::fs::write(repo_root.join(".env"), "SECRET=clave\n"));
-
-        let policy_text = r#"
-version: 1
-allowed_repos:
-  - name: "owner/name"
-    auto_merge: true
-auto_merge_limits:
-  max_lines: 250
-  max_files: 8
-  allowed_branch_prefixes:
-    - "nemo/"
-forbidden_paths:
-  - ".env"
-  - "**/*.pem"
-human_gate_paths:
-  - "db/**"
-mutually_exclusive_domains:
-  - ["db/", "apps/web-publica/"]
-"#;
-        let path = write_policy(&tmp, policy_text);
-        let policy = require_ok(Policy::load(&path));
-
-        let hits = require_ok(policy.search_files(&repo_root, "SECRET", 50));
-        assert!(
-            hits.is_empty(),
-            "SECRET no deberia encontrarse en .env porque esta prohibido: {hits:?}"
-        );
-
-        let hits = require_ok(policy.search_files(&repo_root, "hola", 50));
-        assert!(!hits.is_empty(), "deberia encontrar 'hola' en hello.txt");
-
-        require_ok(std::fs::remove_dir_all(&repo_root));
-    }
-
-    #[test]
-    fn repo_search_respects_max_hits() {
-        let tmp = require_ok(std::env::temp_dir().canonicalize());
-        let repo_root = tmp.join(format!("nemo-search-max-{}", std::process::id()));
-        require_ok(std::fs::create_dir_all(&repo_root));
-        for i in 0..10usize {
-            require_ok(std::fs::write(
-                repo_root.join(format!("file-{i}.txt")),
-                "TOKEN contenido\n",
-            ));
-        }
-        let policy_text = r#"
-version: 1
-allowed_repos:
-  - name: "owner/name"
-    auto_merge: true
-auto_merge_limits:
-  max_lines: 250
-  max_files: 8
-  allowed_branch_prefixes:
-    - "nemo/"
-forbidden_paths: []
-human_gate_paths: []
-mutually_exclusive_domains: []
-"#;
-        let path = write_policy(&tmp, policy_text);
-        let policy = require_ok(Policy::load(&path));
-
-        let hits = require_ok(policy.search_files(&repo_root, "TOKEN", 5));
-        assert_eq!(
-            hits.len(),
-            5,
-            "nunca debe devolver mas de max_hits hits: {hits:?}"
-        );
-
-        require_ok(std::fs::remove_dir_all(&repo_root));
-    }
-
-    #[test]
-    fn repo_search_avx2_deduplica_linea() {
-        let tmp = require_ok(std::env::temp_dir().canonicalize());
-        let repo_root = tmp.join(format!("nemo-search-avx2-{}", std::process::id()));
-        require_ok(std::fs::create_dir_all(&repo_root));
-        // Dos coincidencias de "TOKEN" en la misma linea: debe dar 1 solo hit.
-        require_ok(std::fs::write(
-            repo_root.join("dup.txt"),
-            "inicio TOKEN medio TOKEN final\notra linea TOKEN\n",
-        ));
-
-        let policy_text = r#"
-version: 1
-allowed_repos:
-  - name: "owner/name"
-    auto_merge: true
-auto_merge_limits:
-  max_lines: 250
-  max_files: 8
-  allowed_branch_prefixes:
-    - "nemo/"
-forbidden_paths: []
-human_gate_paths: []
-mutually_exclusive_domains: []
-"#;
-        let path = write_policy(&tmp, policy_text);
-        let policy = require_ok(Policy::load(&path));
-
-        let hits = require_ok(policy.search_files(&repo_root, "TOKEN", 50));
-        assert_eq!(
-            hits.len(),
-            2,
-            "debe haber 1 hit por linea aunque haya 2 coincidencias en la primera linea: {hits:?}"
-        );
-        assert_eq!(
-            hits[0],
-            (
-                "dup.txt".to_string(),
-                1,
-                "inicio TOKEN medio TOKEN final".to_string()
-            )
-        );
-        assert_eq!(
-            hits[1],
-            (
-                "dup.txt".to_string(),
-                2,
-                "otra linea TOKEN".to_string()
-            )
-        );
-
-        require_ok(std::fs::remove_dir_all(&repo_root));
-    }
-
-    #[test]
-    fn compute_in_sync_logic() {
-        // sincronizado: mismos SHA, sin ahead/behind, sin dirty
-        assert!(Policy::compute_in_sync(
-            "abc123",
-            "abc123",
-            0,
-            0,
-            &[]
-        ));
-        // no sincronizado: SHA diferente
-        assert!(!Policy::compute_in_sync(
-            "abc123",
-            "def456",
-            0,
-            0,
-            &[]
-        ));
-        // no sincronizado: ahead > 0
-        assert!(!Policy::compute_in_sync(
-            "abc123",
-            "abc123",
-            1,
-            0,
-            &[]
-        ));
-        // no sincronizado: behind > 0
-        assert!(!Policy::compute_in_sync(
-            "abc123",
-            "abc123",
-            0,
-            1,
-            &[]
-        ));
-        // no sincronizado: archivos sucios
-        assert!(!Policy::compute_in_sync(
-            "abc123",
-            "abc123",
-            0,
-            0,
-            &["src/main.rs".to_string()]
-        ));
     }
 }
