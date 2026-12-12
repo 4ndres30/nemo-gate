@@ -4,6 +4,7 @@ members = [
     "crates/nemo-core",
     "crates/nemo-gate",
     "crates/nex0-kernels",
+    "crates/nemo-compute",
 ]
 
 [profile.release]

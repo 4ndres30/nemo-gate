@@ -143,6 +143,45 @@ pub fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
     hex::encode(h2.finalize())
 }
 
+fn derive_client_secret(client_id: &str, secret: &str) -> String {
+    let msg = format!("csec:{}", client_id);
+    hmac_sha256_hex(secret.as_bytes(), msg.as_bytes())
+}
+
+fn is_stateless_client_valid(cid: &str, csec: &str) -> bool {
+    if !cid.starts_with("nemo_cid_") || csec.is_empty() {
+        return false;
+    }
+    match auth_token() {
+        Ok(secret) => {
+            let expected = derive_client_secret(cid, &secret);
+            constant_time_eq(csec.as_bytes(), expected.as_bytes())
+        }
+        Err(_) => false,
+    }
+}
+
+fn validate_client_credentials(stw: &OAuthState, cid: &str, csec: &str) -> bool {
+    if cid.is_empty() {
+        return false;
+    }
+    if let Some(c) = stw.clients.get(cid) {
+        return match &c.client_secret {
+            Some(s) => constant_time_eq(csec.as_bytes(), s.as_bytes()),
+            None => csec.is_empty(),
+        };
+    }
+    if let Some(st_cid) = static_client_id() {
+        if cid == st_cid {
+            return match static_client_secret() {
+                Some(st_csec) => constant_time_eq(csec.as_bytes(), st_csec.as_bytes()),
+                None => csec.is_empty(),
+            };
+        }
+    }
+    is_stateless_client_valid(cid, csec)
+}
+
 pub fn oauth_state() -> Arc<RwLock<OAuthState>> {
     static STATE: once_cell::sync::Lazy<Arc<RwLock<OAuthState>>> = once_cell::sync::Lazy::new(|| {
         let mut clients = HashMap::new();
@@ -384,15 +423,18 @@ pub fn handle_oauth_route(
         ("POST", "/oauth/register") => {
             let st = oauth_state();
             let mut stw = match st.write() {
-            Ok(g) => g,
-            Err(_) => return None,
-        };
+                Ok(g) => g,
+                Err(_) => return None,
+            };
             let m = parse_form(body);
             if m.is_empty() {
                 if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) {
                     if let Some(uris) = v.get("redirect_uris").and_then(|u| u.as_array()) {
-                        let cid = format!("nemo_cid_{}", next_id(&mut stw));
-                        let csec = Some(format!("nemo_csec_{}", next_id(&mut stw)));
+                        let cid = format!("nemo_cid_{}_{}", now_secs(), next_id(&mut stw));
+                        let csec = Some(match auth_token() {
+                            Ok(sec) => derive_client_secret(&cid, &sec),
+                            Err(_) => format!("nemo_csec_{}", next_id(&mut stw)),
+                        });
                         let mut reg_uris = Vec::new();
                         for u in uris {
                             if let Some(s) = u.as_str() {
@@ -421,7 +463,7 @@ pub fn handle_oauth_route(
                         return Some(OAuthResponse {
                             status: 201,
                             content_type: "application/json",
-                                                        extra_headers: Vec::new(),
+                            extra_headers: Vec::new(),
                             body: serde_json::to_vec(&resp).unwrap_or_default(),
                         });
                     }
@@ -429,7 +471,7 @@ pub fn handle_oauth_route(
                 return Some(OAuthResponse {
                     status: 400,
                     content_type: "application/json",
-                                        extra_headers: Vec::new(),
+                    extra_headers: Vec::new(),
                     body: b"{\"error\":\"invalid_request\"}".to_vec(),
                 });
             }
@@ -442,8 +484,11 @@ pub fn handle_oauth_route(
                         .collect()
                 })
                 .unwrap_or_default();
-            let cid = format!("nemo_cid_{}", next_id(&mut stw));
-            let csec = Some(format!("nemo_csec_{}", next_id(&mut stw)));
+            let cid = format!("nemo_cid_{}_{}", now_secs(), next_id(&mut stw));
+            let csec = Some(match auth_token() {
+                Ok(sec) => derive_client_secret(&cid, &sec),
+                Err(_) => format!("nemo_csec_{}", next_id(&mut stw)),
+            });
             let csec_clone = csec.clone();
             let redirect_uris_clone = redirect_uris.clone();
             stw.clients.insert(
@@ -466,7 +511,7 @@ pub fn handle_oauth_route(
             Some(OAuthResponse {
                 status: 201,
                 content_type: "application/json",
-                                extra_headers: Vec::new(),
+                extra_headers: Vec::new(),
                 body: serde_json::to_vec(&resp).unwrap_or_default(),
             })
         }
@@ -499,7 +544,7 @@ pub fn handle_oauth_route(
             Some(OAuthResponse {
                 status: 200,
                 content_type: "text/html",
-                                extra_headers: Vec::new(),
+                extra_headers: Vec::new(),
                 body: html.into_bytes(),
             })
         }
@@ -508,14 +553,14 @@ pub fn handle_oauth_route(
                 let ip = cf_ip.unwrap_or("unknown");
                 let st = oauth_state();
                 let mut stw = match st.write() {
-            Ok(g) => g,
-            Err(_) => return None,
-        };
+                    Ok(g) => g,
+                    Err(_) => return None,
+                };
                 if !check_rate_limit(ip, &mut stw) {
                     return Some(OAuthResponse {
                         status: 429,
                         content_type: "text/plain",
-                                                extra_headers: Vec::new(),
+                        extra_headers: Vec::new(),
                         body: b"429 Too Many Requests".to_vec(),
                     });
                 }
@@ -528,7 +573,7 @@ pub fn handle_oauth_route(
                         return Some(OAuthResponse {
                             status: 403,
                             content_type: "text/html",
-                                                        extra_headers: Vec::new(),
+                            extra_headers: Vec::new(),
                             body: b"<html><body>Token invalido</body></html>".to_vec(),
                         });
                     }
@@ -538,7 +583,7 @@ pub fn handle_oauth_route(
                     return Some(OAuthResponse {
                         status: 403,
                         content_type: "text/html",
-                                                extra_headers: Vec::new(),
+                        extra_headers: Vec::new(),
                         body: b"<html><body>Token invalido</body></html>".to_vec(),
                     });
                 }
@@ -546,17 +591,15 @@ pub fn handle_oauth_route(
                 let state = m.get("state").cloned().unwrap_or_default();
                 let code_challenge = m.get("code_challenge").cloned().unwrap_or_default();
                 let client_id = m.get("client_id").cloned().unwrap_or_default();
-                let client_ok = if let Some(st_cid) = static_client_id() {
-                    client_id == st_cid || stw.clients.contains_key(&client_id)
-                } else {
-                    stw.clients.contains_key(&client_id)
-                };
+                let client_ok = client_id.starts_with("nemo_cid_")
+                    || stw.clients.contains_key(&client_id)
+                    || static_client_id().as_deref() == Some(client_id.as_str());
                 if !client_ok {
                     record_failed_attempt(ip, &mut stw);
                     return Some(OAuthResponse {
                         status: 400,
                         content_type: "text/html",
-                                                extra_headers: Vec::new(),
+                        extra_headers: Vec::new(),
                         body: b"<html><body>Cliente no registrado</body></html>".to_vec(),
                     });
                 }
@@ -572,7 +615,7 @@ pub fn handle_oauth_route(
                     return Some(OAuthResponse {
                         status: 400,
                         content_type: "text/html",
-                                                extra_headers: Vec::new(),
+                        extra_headers: Vec::new(),
                         body: b"<html><body>Redirect URI invalido</body></html>".to_vec(),
                     });
                 }
@@ -599,14 +642,14 @@ pub fn handle_oauth_route(
                 Some(OAuthResponse {
                     status: 302,
                     content_type: "text/html",
-                                        extra_headers: vec![("Location", location)],
+                    extra_headers: vec![("Location", location)],
                     body: Vec::new(),
                 })
             } else {
                 Some(OAuthResponse {
                     status: 400,
                     content_type: "text/html",
-                                        extra_headers: Vec::new(),
+                    extra_headers: Vec::new(),
                     body: b"<html><body>Bad request</body></html>".to_vec(),
                 })
             }
@@ -615,73 +658,41 @@ pub fn handle_oauth_route(
             if content_type.contains("application/x-www-form-urlencoded") {
                 let m = parse_form(body);
                 let grant_type = m.get("grant_type").cloned().unwrap_or_default();
-                let client_id = m.get("client_id").cloned().unwrap_or_default();
-                let client_secret = m.get("client_secret").cloned().unwrap_or_default();
+                let form_client_id = m.get("client_id").cloned().unwrap_or_default();
+                let form_client_secret = m.get("client_secret").cloned().unwrap_or_default();
+                let (eff_client_id, eff_client_secret) = if !form_client_id.is_empty() {
+                    (form_client_id, form_client_secret)
+                } else if let Some(auth_val) = auth_basic {
+                    extract_basic_auth_from_header(auth_val).unwrap_or_default()
+                } else {
+                    (String::new(), String::new())
+                };
                 let st = oauth_state();
                 let stw = match st.read() {
-    Ok(g) => g,
-    Err(_) => return None,
-};
-                let client_valid = if !client_id.is_empty() {
-                    if let Some(c) = stw.clients.get(&client_id) {
-                        match &c.client_secret {
-                            Some(s) => constant_time_eq(client_secret.as_bytes(), s.as_bytes()),
-                            None => client_secret.is_empty(),
-                        }
-                    } else if let Some(st_cid) = static_client_id() {
-                        client_id == st_cid && {
-                            if let Some(st_csec) = &static_client_secret() {
-                                constant_time_eq(client_secret.as_bytes(), st_csec.as_bytes())
-                            } else {
-                                client_secret.is_empty()
-                            }
-                        }
-                    } else {
-                        false
-                    }
-                } else if let Some(auth_val) = auth_basic {
-                    if let Some((cid, csec)) = extract_basic_auth_from_header(auth_val) {
-                        if let Some(c) = stw.clients.get(&cid) {
-                            match &c.client_secret {
-                                Some(s) => constant_time_eq(csec.as_bytes(), s.as_bytes()),
-                                None => csec.is_empty(),
-                            }
-                        } else if let Some(st_cid) = static_client_id() {
-                            cid == st_cid && {
-                                if let Some(st_csec) = &static_client_secret() {
-                                    constant_time_eq(csec.as_bytes(), st_csec.as_bytes())
-                                } else {
-                                    csec.is_empty()
-                                }
-                            }
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                } else {
-                    false
+                    Ok(g) => g,
+                    Err(_) => return None,
                 };
+                let client_valid =
+                    validate_client_credentials(&stw, &eff_client_id, &eff_client_secret);
                 drop(stw);
-                if !client_valid {
-                    return Some(OAuthResponse {
-                        status: 401,
-                        content_type: "application/json",
-                                                extra_headers: Vec::new(),
-                        body: b"{\"error\":\"invalid_client\"}".to_vec(),
-                    });
-                }
                 match grant_type.as_str() {
                     "authorization_code" => {
+                        if !client_valid {
+                            return Some(OAuthResponse {
+                                status: 401,
+                                content_type: "application/json",
+                                extra_headers: Vec::new(),
+                                body: b"{\"error\":\"invalid_client\"}".to_vec(),
+                            });
+                        }
                         let code = m.get("code").cloned().unwrap_or_default();
                         let code_verifier = m.get("code_verifier").cloned().unwrap_or_default();
                         let redirect_uri = m.get("redirect_uri").cloned().unwrap_or_default();
                         let st = oauth_state();
                         let codes = match st.read() {
-    Ok(g) => g,
-    Err(_) => return None,
-};
+                            Ok(g) => g,
+                            Err(_) => return None,
+                        };
                         let oc = codes.codes.get(&code).cloned();
                         drop(codes);
                         let oc = match oc {
@@ -690,7 +701,7 @@ pub fn handle_oauth_route(
                                 return Some(OAuthResponse {
                                     status: 400,
                                     content_type: "application/json",
-                                                                        extra_headers: Vec::new(),
+                                    extra_headers: Vec::new(),
                                     body: b"{\"error\":\"invalid_grant\"}".to_vec(),
                                 })
                             }
@@ -699,15 +710,15 @@ pub fn handle_oauth_route(
                             return Some(OAuthResponse {
                                 status: 400,
                                 content_type: "application/json",
-                                                                extra_headers: Vec::new(),
+                                extra_headers: Vec::new(),
                                 body: b"{\"error\":\"invalid_grant\"}".to_vec(),
                             });
                         }
-                        if oc.client_id != client_id {
+                        if oc.client_id != eff_client_id {
                             return Some(OAuthResponse {
                                 status: 400,
                                 content_type: "application/json",
-                                                                extra_headers: Vec::new(),
+                                extra_headers: Vec::new(),
                                 body: b"{\"error\":\"invalid_grant\"}".to_vec(),
                             });
                         }
@@ -715,7 +726,7 @@ pub fn handle_oauth_route(
                             return Some(OAuthResponse {
                                 status: 400,
                                 content_type: "application/json",
-                                                                extra_headers: Vec::new(),
+                                extra_headers: Vec::new(),
                                 body: b"{\"error\":\"invalid_grant\"}".to_vec(),
                             });
                         }
@@ -724,7 +735,7 @@ pub fn handle_oauth_route(
                                 return Some(OAuthResponse {
                                     status: 400,
                                     content_type: "application/json",
-                                                                        extra_headers: Vec::new(),
+                                    extra_headers: Vec::new(),
                                     body: b"{\"error\":\"invalid_grant\"}".to_vec(),
                                 });
                             }
@@ -735,7 +746,7 @@ pub fn handle_oauth_route(
                                 return Some(OAuthResponse {
                                     status: 500,
                                     content_type: "application/json",
-                                                                        extra_headers: Vec::new(),
+                                    extra_headers: Vec::new(),
                                     body: b"{\"error\":\"server_error\"}".to_vec(),
                                 })
                             }
@@ -752,7 +763,7 @@ pub fn handle_oauth_route(
                         return Some(OAuthResponse {
                             status: 200,
                             content_type: "application/json",
-                                                        extra_headers: Vec::new(),
+                            extra_headers: Vec::new(),
                             body: serde_json::to_vec(&resp).unwrap_or_default(),
                         });
                     }
@@ -764,7 +775,7 @@ pub fn handle_oauth_route(
                                 return Some(OAuthResponse {
                                     status: 500,
                                     content_type: "application/json",
-                                                                        extra_headers: Vec::new(),
+                                    extra_headers: Vec::new(),
                                     body: b"{\"error\":\"server_error\"}".to_vec(),
                                 })
                             }
@@ -773,29 +784,48 @@ pub fn handle_oauth_route(
                             return Some(OAuthResponse {
                                 status: 400,
                                 content_type: "application/json",
-                                                                extra_headers: Vec::new(),
+                                extra_headers: Vec::new(),
                                 body: b"{\"error\":\"invalid_grant\"}".to_vec(),
                             });
                         }
+                        if !client_valid && !eff_client_id.starts_with("nemo_cid_") {
+                            return Some(OAuthResponse {
+                                status: 401,
+                                content_type: "application/json",
+                                extra_headers: Vec::new(),
+                                body: b"{\"error\":\"invalid_client\"}".to_vec(),
+                            });
+                        }
                         let access_token = sign_stateless("at", now_secs() + 86400, &secret);
+                        let new_refresh_token =
+                            sign_stateless("rt", now_secs() + 2592000, &secret);
                         let resp = serde_json::json!({
                             "access_token": access_token,
                             "token_type": "Bearer",
                             "expires_in": 86400,
+                            "refresh_token": new_refresh_token,
                             "scope": "mcp"
                         });
                         return Some(OAuthResponse {
                             status: 200,
                             content_type: "application/json",
-                                                        extra_headers: Vec::new(),
+                            extra_headers: Vec::new(),
                             body: serde_json::to_vec(&resp).unwrap_or_default(),
                         });
                     }
                     _ => {
+                        if !client_valid {
+                            return Some(OAuthResponse {
+                                status: 401,
+                                content_type: "application/json",
+                                extra_headers: Vec::new(),
+                                body: b"{\"error\":\"invalid_client\"}".to_vec(),
+                            });
+                        }
                         return Some(OAuthResponse {
                             status: 400,
                             content_type: "application/json",
-                                                        extra_headers: Vec::new(),
+                            extra_headers: Vec::new(),
                             body: b"{\"error\":\"unsupported_grant_type\"}".to_vec(),
                         })
                     }
@@ -804,7 +834,7 @@ pub fn handle_oauth_route(
             Some(OAuthResponse {
                 status: 400,
                 content_type: "application/json",
-                                extra_headers: Vec::new(),
+                extra_headers: Vec::new(),
                 body: b"{\"error\":\"invalid_request\"}".to_vec(),
             })
         }
@@ -813,12 +843,15 @@ pub fn handle_oauth_route(
 }
 
 pub fn extract_basic_auth_from_header(auth_header: &str) -> Option<(String, String)> {
-    let b64 = auth_header.strip_prefix("Basic ")?;
+    let b64 = auth_header
+        .strip_prefix("Basic ")
+        .unwrap_or(auth_header)
+        .trim();
     let decoded = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
     let s = std::str::from_utf8(&decoded).ok()?;
     let mut parts = s.splitn(2, ':');
-    let cid = parts.next()?.to_string();
-    let csec = parts.next()?.to_string();
+    let cid = url_decode(parts.next()?);
+    let csec = url_decode(parts.next()?);
     Some((cid, csec))
 }
 
@@ -910,5 +943,29 @@ mod tests {
             }
         }
         assert!(es_json_valido, "body no es JSON valido");
+    }
+
+    #[test]
+    fn basic_auth_parses_with_and_without_prefix() {
+        let b64 = base64::engine::general_purpose::STANDARD.encode("nemo_cid_1:secret_abc");
+        let with_prefix = format!("Basic {}", b64);
+        assert_eq!(
+            extract_basic_auth_from_header(&with_prefix),
+            Some(("nemo_cid_1".to_string(), "secret_abc".to_string()))
+        );
+        assert_eq!(
+            extract_basic_auth_from_header(&b64),
+            Some(("nemo_cid_1".to_string(), "secret_abc".to_string()))
+        );
+    }
+
+    #[test]
+    fn stateless_client_secret_is_deterministic() {
+        let s1 = derive_client_secret("nemo_cid_123_1", "test_master_secret_32_chars_minimum");
+        let s2 = derive_client_secret("nemo_cid_123_1", "test_master_secret_32_chars_minimum");
+        let s3 = derive_client_secret("nemo_cid_123_2", "test_master_secret_32_chars_minimum");
+        assert_eq!(s1, s2);
+        assert_ne!(s1, s3);
+        assert_eq!(s1.len(), 64);
     }
 }

@@ -71,6 +71,7 @@ fn config_bind_dirs() -> Vec<PathBuf> {
     let candidates = [
         home_path.join(".config/opencode"),
         home_path.join(".local/share/opencode"),
+        home_path.join(".local/state/opencode"),
         home_path.join(".cache"),
         home_path.join(".cargo"),
     ];
@@ -84,7 +85,7 @@ fn config_bind_dirs() -> Vec<PathBuf> {
 ///
 /// Sandbox: `--ro-bind / /`, `--dev /dev`, `--proc /proc`, `--tmpfs /tmp`,
 /// `--bind <repo> <repo>`, `--bind` a directorios de config/cache necesarios,
-/// `--die-with-parent`, `--new-session` y `--hide /etc/ta-suite`. No se heredan
+/// `--die-with-parent`, `--new-session` y `--tmpfs /etc/ta-suite`. No se heredan
 /// variables de entorno sensibles.
 fn build_opencode_command(repo_path: &Path, prompt: &str) -> Command {
     let mut cmd = if bwrap_available() {
@@ -96,7 +97,7 @@ fn build_opencode_command(repo_path: &Path, prompt: &str) -> Command {
             "--tmpfs", "/tmp",
             "--die-with-parent",
             "--new-session",
-            "--hide", "/etc/ta-suite",
+            "--tmpfs", "/etc/ta-suite",
         ]);
         let repo_str = repo_path.to_string_lossy();
         b.args(["--bind", repo_str.as_ref(), repo_str.as_ref()]);

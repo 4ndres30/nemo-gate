@@ -18,6 +18,9 @@ use crate::github::GitHubClient;
 use crate::mcp_tools::{all_tool_schemas, OpencodeJobStatusResult};
 use crate::repo_ops::{create_repo, file_write};
 use dashmap::DashMap;
+use nemo_compute::error::ComputeError;
+use nemo_compute::guardrails::{CancelFlag, TimeoutConfig};
+use nemo_compute::mcp::{compute_tool_schemas, ComputeSimParams};
 use nemo_core::error::GateError;
 use nemo_core::policy::Policy;
 use nemo_core::RepoIndex;
@@ -25,6 +28,7 @@ use serde_json::Value;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Mutex;
 
 pub const POLICY_PATH: &str = "policy.yaml";
@@ -79,6 +83,8 @@ pub struct AppState {
     pub opencode_children: Arc<DashMap<String, Arc<Mutex<Option<tokio::process::Child>>>>>,
     /// Conjunto de job_ids marcados como cancelados.
     pub opencode_cancelled: Arc<DashMap<String, ()>>,
+    /// Bandera de cancelación cooperativa para cómputo SIM (nc_timeout_kill).
+    pub compute_cancel: Arc<CancelFlag>,
     /// Orden de insercion de job_ids para eviccion FIFO (maximo 50, LOGS_LRU50).
     pub opencode_order: Arc<Mutex<VecDeque<String>>>,
 }
@@ -94,6 +100,7 @@ impl AppState {
             opencode_active: Arc::new(DashMap::new()),
             opencode_children: Arc::new(DashMap::new()),
             opencode_cancelled: Arc::new(DashMap::new()),
+            compute_cancel: Arc::new(CancelFlag::new()),
             opencode_order: Arc::new(Mutex::new(VecDeque::new())),
         })
     }
@@ -134,13 +141,22 @@ impl AppState {
             "ping" => Some(to_value(serde_json::json!({}))?),
             "tools/list" => {
                 let schemas = all_tool_schemas()?;
-                let schemas: Vec<Value> = schemas
+                let mut schemas: Vec<Value> = schemas
                     .into_iter()
                     .map(|mut s| {
                         s.input_schema = normalize_json_schema(s.input_schema);
                         to_value(&s).unwrap_or(Value::Null)
                     })
                     .collect();
+                // Herramientas de cómputo Fase 2B (nemo-compute).
+                let compute_schemas = compute_tool_schemas().map_err(compute_err_to_gate)?;
+                for cs in compute_schemas {
+                    schemas.push(serde_json::json!({
+                        "name": cs.name,
+                        "description": cs.description,
+                        "inputSchema": cs.input_schema,
+                    }));
+                }
                 Some(to_value(serde_json::json!({ "tools": schemas }))?)
             }
             "tools/call" => Some(self.handle_tool_call(params).await?),
@@ -163,6 +179,10 @@ impl AppState {
             "opencode_job_cancel" => Some(self.tool_opencode_job_cancel(params).await?),
             "create_repo" => Some(self.tool_create_repo(params).await?),
             "file_write" => Some(self.tool_file_write(params).await?),
+            "compute_exact" => Some(self.tool_compute_exact(params).await?),
+            "compute_binary" => Some(self.tool_compute_binary(params).await?),
+            "compute_math" => Some(self.tool_compute_math(params).await?),
+            "compute_sim" => Some(self.tool_compute_sim(params).await?),
             _ => {
                 if is_notification {
                     None
@@ -220,6 +240,10 @@ impl AppState {
             "opencode_job_cancel" => self.tool_opencode_job_cancel(arguments).await,
             "create_repo" => self.tool_create_repo(arguments).await,
             "file_write" => self.tool_file_write(arguments).await,
+            "compute_exact" => self.tool_compute_exact(arguments).await,
+            "compute_binary" => self.tool_compute_binary(arguments).await,
+            "compute_math" => self.tool_compute_math(arguments).await,
+            "compute_sim" => self.tool_compute_sim(arguments).await,
             _ => {
                 return Err(GateError::PolicyDenied(format!(
                     "herramienta desconocida: {name}"
@@ -303,6 +327,65 @@ impl AppState {
     async fn tool_file_write(&self, params: Value) -> Result<Value, GateError> {
         file_write(self, params).await
     }
+
+    async fn tool_compute_exact(&self, params: Value) -> Result<Value, GateError> {
+        let arguments = params;
+        let result = tokio::task::spawn_blocking(move || {
+            nemo_compute::mcp::dispatch_compute_tool("compute_exact", arguments, &CancelFlag::new())
+        })
+        .await
+        .map_err(|e| GateError::GithubApi(format!("compute_exact tarea falló: {e}")))?;
+        result.map_err(compute_err_to_gate)
+    }
+
+    async fn tool_compute_binary(&self, params: Value) -> Result<Value, GateError> {
+        let arguments = params;
+        let result = tokio::task::spawn_blocking(move || {
+            nemo_compute::mcp::dispatch_compute_tool("compute_binary", arguments, &CancelFlag::new())
+        })
+        .await
+        .map_err(|e| GateError::GithubApi(format!("compute_binary tarea falló: {e}")))?;
+        result.map_err(compute_err_to_gate)
+    }
+
+    async fn tool_compute_math(&self, params: Value) -> Result<Value, GateError> {
+        let arguments = params;
+        let result = tokio::task::spawn_blocking(move || {
+            nemo_compute::mcp::dispatch_compute_tool("compute_math", arguments, &CancelFlag::new())
+        })
+        .await
+        .map_err(|e| GateError::GithubApi(format!("compute_math tarea falló: {e}")))?;
+        result.map_err(compute_err_to_gate)
+    }
+
+    async fn tool_compute_sim(&self, params: Value) -> Result<Value, GateError> {
+        let p: ComputeSimParams = serde_json::from_value(params.clone()).map_err(|e| {
+            GateError::GithubApi(format!("compute_sim params inválidos: {e}"))
+        })?;
+        let timeout = TimeoutConfig::new(p.timeout_ms).map_err(compute_err_to_gate)?;
+        let flag = Arc::clone(&self.compute_cancel);
+        let flag_blocking = Arc::clone(&flag);
+        let handle = tokio::task::spawn_blocking(move || {
+            nemo_compute::mcp::dispatch_compute_tool("compute_sim", params, &flag_blocking)
+        });
+        let result = tokio::time::timeout(Duration::from_millis(timeout.timeout_ms), handle)
+            .await
+            .map_err(|_elapsed| {
+                flag.cancel();
+                GateError::GithubApi(format!(
+                    "[E_COMPUTE_TIMEOUT] compute_sim excedió timeout_ms={}",
+                    timeout.timeout_ms
+                ))
+            })?
+            .map_err(|e| GateError::GithubApi(format!("compute_sim tarea falló: {e}")))?;
+        result.map_err(compute_err_to_gate)
+    }
+}
+
+/// Mapea un `ComputeError` a `GateError` preservando el código máquina
+/// `E_COMPUTE_*` en el mensaje para diagnóstico JSON-RPC.
+fn compute_err_to_gate(e: ComputeError) -> GateError {
+    GateError::GithubApi(format!("[{}] {}", e.code(), e))
 }
 
 /// Devuelve los ultimos `max_bytes` de `bytes` como UTF-8, sustituyendo
