@@ -3,8 +3,8 @@
 //! Operaciones de repositorio para `create_repo` y `file_write`.
 //! Cero shell: solo `std::process::Command` directo.
 
-use crate::mcp::AppState;
 use crate::mcp::normalize_slug;
+use crate::mcp::AppState;
 use nemo_core::error::GateError;
 use nemo_core::policy::Policy;
 use nemo_core::types::RepoSlug;
@@ -16,34 +16,49 @@ use std::process::Command;
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct CreateRepoParams {
     pub name: String,
-    #[serde(default)] pub owner: Option<String>,
-    #[serde(default)] pub create_remote: bool,
-    #[serde(default = "default_true")] pub private: bool,
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub create_remote: bool,
+    #[serde(default = "default_true")]
+    pub private: bool,
     pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct CreateRepoResult {
-    pub repo: String, pub local_path: String,
-    pub remote_created: bool, pub clone_url: Option<String>,
+    pub repo: String,
+    pub local_path: String,
+    pub remote_created: bool,
+    pub clone_url: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct FileWriteParams {
-    pub repo: String, pub path: String,
-    pub content: String, pub commit_message: Option<String>,
+    pub repo: String,
+    pub path: String,
+    pub content: String,
+    pub commit_message: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct FileWriteResult {
-    pub repo: String, pub path: String, pub committed: bool,
+    pub repo: String,
+    pub path: String,
+    pub committed: bool,
 }
 
-fn default_true() -> bool { true }
+fn default_true() -> bool {
+    true
+}
 
 fn validar_nombre(name: &str) -> Result<(), GateError> {
-    if name.is_empty() || name.contains("..") || name.contains('/') ||
-       !name.bytes().all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_'))
+    if name.is_empty()
+        || name.contains("..")
+        || name.contains('/')
+        || !name
+            .bytes()
+            .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_'))
     {
         return Err(GateError::PolicyDenied(format!("nombre invalido: {name}")));
     }
@@ -55,7 +70,9 @@ fn validar_ruta(path: &str, policy: &Policy) -> Result<(), GateError> {
         return Err(GateError::PolicyDenied("ruta vacia".into()));
     }
     if path.split('/').any(|c| c == "..") {
-        return Err(GateError::PolicyDenied(format!("ruta insegura (..): {path}")));
+        return Err(GateError::PolicyDenied(format!(
+            "ruta insegura (..): {path}"
+        )));
     }
     if path == ".git" || path.starts_with(".git/") || policy.forbidden.is_match(path) {
         return Err(GateError::PolicyDenied(format!("ruta prohibida: {path}")));
@@ -64,46 +81,72 @@ fn validar_ruta(path: &str, policy: &Policy) -> Result<(), GateError> {
 }
 
 fn run_git(dir: &Path, args: &[&str]) -> Result<std::process::Output, GateError> {
-    Command::new("git").args(args).current_dir(dir)
+    Command::new("git")
+        .args(args)
+        .current_dir(dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .output().map_err(|e| GateError::GitExec(format!("git fallo: {e}")))
+        .output()
+        .map_err(|e| GateError::GitExec(format!("git fallo: {e}")))
 }
 
 fn check_ok(output: &std::process::Output, cmd: &str) -> Result<(), GateError> {
-    if output.status.success() { return Ok(()); }
+    if output.status.success() {
+        return Ok(());
+    }
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     Err(GateError::GitExec(format!("{cmd} fallo: {stderr}")))
 }
 
 pub async fn create_repo(state: &AppState, params: Value) -> Result<Value, GateError> {
     let p: CreateRepoParams = serde_json::from_value(params).map_err(|e| {
-        GateError::GithubApi(format!("parametros create_repo invalidos: {e}"))
+        GateError::InvalidParams(format!("parametros create_repo invalidos: {e}"))
     })?;
     let owner = p.owner.as_deref().unwrap_or("4ndres30");
     validar_nombre(&p.name)?;
     let slug_str = format!("{owner}/{}", p.name);
-    let slug = RepoSlug::new(&slug_str).map_err(|e| GateError::PolicyDenied(format!("slug invalido: {e}")))?;
+    let slug = RepoSlug::new(&slug_str)
+        .map_err(|e| GateError::PolicyDenied(format!("slug invalido: {e}")))?;
     let policy = state.load_policy()?;
-    let workspace_root = policy.workspace_root().ok_or_else(|| GateError::PolicyDenied("workspace_root no configurado".into()))?;
+    let workspace_root = policy
+        .workspace_root()
+        .ok_or_else(|| GateError::PolicyDenied("workspace_root no configurado".into()))?;
     let target_dir = workspace_root.join(&p.name);
     if target_dir.exists() {
-        return Err(GateError::PolicyDenied(format!("ya existe: {}", target_dir.display())));
+        return Err(GateError::PolicyDenied(format!(
+            "ya existe: {}",
+            target_dir.display()
+        )));
     }
-    fs::create_dir_all(&target_dir).map_err(|e| GateError::GitExec(format!("no se pudo crear dir: {e}")))?;
+    fs::create_dir_all(&target_dir)
+        .map_err(|e| GateError::GitExec(format!("no se pudo crear dir: {e}")))?;
     let out = run_git(&target_dir, &["init", "-b", "main"])?;
     check_ok(&out, "git init")?;
-    fs::write(target_dir.join(".gitignore"), "target/\n*.rs.bak\n").map_err(|e| GateError::GitExec(format!("no se pudo escribir .gitignore: {e}")))?;
+    fs::write(target_dir.join(".gitignore"), "target/\n*.rs.bak\n")
+        .map_err(|e| GateError::GitExec(format!("no se pudo escribir .gitignore: {e}")))?;
     let map_dir = target_dir.join(".nemo");
-    fs::create_dir_all(&map_dir).map_err(|e| GateError::GitExec(format!("no se pudo crear .nemo: {e}")))?;
-    fs::write(map_dir.join("MAP.sil"), format!("H|repo={slug_str}|root={}|lang=rust2021|schema=ngm/1|gen=1|policy=policy.yaml\n", target_dir.display())).map_err(|e| GateError::GitExec(format!("no se pudo escribir MAP.sil: {e}")))?;
+    fs::create_dir_all(&map_dir)
+        .map_err(|e| GateError::GitExec(format!("no se pudo crear .nemo: {e}")))?;
+    fs::write(
+        map_dir.join("MAP.sil"),
+        format!(
+            "H|repo={slug_str}|root={}|lang=rust2021|schema=ngm/1|gen=1|policy=policy.yaml\n",
+            target_dir.display()
+        ),
+    )
+    .map_err(|e| GateError::GitExec(format!("no se pudo escribir MAP.sil: {e}")))?;
     let mut remote_created = false;
     let mut clone_url: Option<String> = None;
     if p.create_remote {
         let github = state.github.lock().await;
-        let client = github.as_ref().ok_or_else(|| GateError::GithubApi("cliente GitHub no disponible".into()))?;
-        let created = client.create_repo(&slug, p.description.as_deref(), p.private).await.map_err(|e| GateError::GithubApi(format!("no se pudo crear repo remoto: {e}")))?;
+        let client = github
+            .as_ref()
+            .ok_or_else(|| GateError::GithubApi("cliente GitHub no disponible".into()))?;
+        let created = client
+            .create_repo(&slug, p.description.as_deref(), p.private)
+            .await
+            .map_err(|e| GateError::GithubApi(format!("no se pudo crear repo remoto: {e}")))?;
         clone_url = Some(created.clone_url.clone());
         remote_created = true;
         drop(github);
@@ -111,29 +154,56 @@ pub async fn create_repo(state: &AppState, params: Value) -> Result<Value, GateE
         check_ok(&out, "git remote add")?;
     }
     let policy_path = std::path::Path::new("policy.yaml");
-    let mut text = fs::read_to_string(policy_path).map_err(|e| GateError::PolicyDenied(format!("no se pudo leer policy.yaml: {e}")))?;
+    let mut text = fs::read_to_string(policy_path)
+        .map_err(|e| GateError::PolicyDenied(format!("no se pudo leer policy.yaml: {e}")))?;
     let marker = "allowed_repos:\n";
-    let pos = text.find(marker).ok_or_else(|| GateError::PolicyDenied("allowed_repos no encontrado".into()))?;
-    text.insert_str(pos + marker.len(), &format!("\n  - name: \"{slug_str}\"\n    local_path: \"{}\"\n    auto_merge: false", target_dir.display()));
-    fs::write(policy_path, &text).map_err(|e| GateError::PolicyDenied(format!("no se pudo escribir policy.yaml: {e}")))?;
+    let pos = text
+        .find(marker)
+        .ok_or_else(|| GateError::PolicyDenied("allowed_repos no encontrado".into()))?;
+    text.insert_str(
+        pos + marker.len(),
+        &format!(
+            "\n  - name: \"{slug_str}\"\n    local_path: \"{}\"\n    auto_merge: false",
+            target_dir.display()
+        ),
+    );
+    fs::write(policy_path, &text)
+        .map_err(|e| GateError::PolicyDenied(format!("no se pudo escribir policy.yaml: {e}")))?;
     state.policy_cache.clear();
-    serde_json::to_value(&CreateRepoResult { repo: slug_str, local_path: target_dir.to_string_lossy().to_string(), remote_created, clone_url }).map_err(|e| GateError::GithubApi(format!("serializacion fallo: {e}")))
+    serde_json::to_value(&CreateRepoResult {
+        repo: slug_str,
+        local_path: target_dir.to_string_lossy().to_string(),
+        remote_created,
+        clone_url,
+    })
+    .map_err(|e| GateError::GithubApi(format!("serializacion fallo: {e}")))
 }
 
 pub async fn file_write(state: &AppState, params: Value) -> Result<Value, GateError> {
-    let p: FileWriteParams = serde_json::from_value(params).map_err(|e| GateError::GithubApi(format!("parametros file_write invalidos: {e}")))?;
+    let p: FileWriteParams = serde_json::from_value(params)
+        .map_err(|e| GateError::InvalidParams(format!("parametros file_write invalidos: {e}")))?;
     let slug_str = normalize_slug(&p.repo);
-    let slug = RepoSlug::new(&slug_str).map_err(|e| GateError::PolicyDenied(format!("slug invalido: {e}")))?;
+    let slug = RepoSlug::new(&slug_str)
+        .map_err(|e| GateError::PolicyDenied(format!("slug invalido: {e}")))?;
     let policy = state.load_policy()?;
-    policy.validate_repo(&slug)?;
-    let repo_root = policy.local_path(&slug).ok_or_else(|| GateError::PolicyDenied(format!("repo sin local_path: {slug_str}")))?;
+    policy.check_writable(&slug)?;
+    let repo_root = policy
+        .local_path(&slug)
+        .ok_or_else(|| GateError::PolicyDenied(format!("repo sin local_path: {slug_str}")))?;
     validar_ruta(&p.path, &policy)?;
+    let repo_lock = state.repo_lock(slug.as_str());
+    let _guard = repo_lock.lock().await;
     let root_path = Path::new(repo_root);
     let full_path = root_path.join(&p.path);
-    if let Some(parent) = full_path.parent() { fs::create_dir_all(parent).map_err(|e| GateError::GitExec(format!("no se pudo crear padre: {e}")))?; }
+    if let Some(parent) = full_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| GateError::GitExec(format!("no se pudo crear padre: {e}")))?;
+    }
     let tmp_path = full_path.with_extension("nemo-tmp");
-    fs::write(&tmp_path, &p.content).map_err(|e| GateError::GitExec(format!("no se pudo escribir temporal: {e}")))?;
-    fs::rename(&tmp_path, &full_path).map_err(|e| GateError::GitExec(format!("no se pudo renombrar: {e}")))?;
+    fs::write(&tmp_path, &p.content)
+        .map_err(|e| GateError::GitExec(format!("no se pudo escribir temporal: {e}")))?;
+    fs::rename(&tmp_path, &full_path)
+        .map_err(|e| GateError::GitExec(format!("no se pudo renombrar: {e}")))?;
     let mut committed = false;
     if let Some(msg) = &p.commit_message {
         if !msg.is_empty() {
@@ -146,5 +216,10 @@ pub async fn file_write(state: &AppState, params: Value) -> Result<Value, GateEr
         }
     }
     state.index_cache.remove(slug.as_str());
-    serde_json::to_value(&FileWriteResult { repo: p.repo, path: p.path, committed }).map_err(|e| GateError::GithubApi(format!("serializacion fallo: {e}")))
+    serde_json::to_value(&FileWriteResult {
+        repo: p.repo,
+        path: p.path,
+        committed,
+    })
+    .map_err(|e| GateError::GithubApi(format!("serializacion fallo: {e}")))
 }
