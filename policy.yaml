@@ -1,6 +1,14 @@
 version: 1
 workspace_root: "/home/javier-h/Proyectos"
 allowed_repos:
+
+  - name: "4ndres30/silicio-brain"
+    local_path: "/home/javier-h/Proyectos/silicio-brain"
+    auto_merge: false
+  - name: "4ndres30/wa-silicio"
+    local_path: "/home/javier-h/Proyectos/wa-silicio"
+    auto_merge: true
+
   - name: "4ndres30/terapeutas-austral-app-V2.0"
     local_path: "/home/javier-h/Proyectos/terapeutas-austral-app-V2.0"
     auto_merge: false

@@ -177,6 +177,7 @@ fn apply_safe_env(cmd: &mut Command, override_home: Option<&str>) {
         "CARGO_INCREMENTAL",
         "SCCACHE_CACHE_SIZE",
         "XDG_CACHE_HOME",
+        "NVIDIA_API_KEY",
     ];
     cmd.env_clear();
     for key in SAFE_VARS {
@@ -243,6 +244,8 @@ fn build_opencode_command(
             ".cargo/bin",
             ".rustup",
             ".local/bin",
+            ".cache/ms-playwright",
+            ".local/share/pnpm",
         ] {
             let src = real_home_path.join(rel);
             if src.is_dir() {
@@ -250,13 +253,36 @@ fn build_opencode_command(
                 b.args(["--ro-bind", &s, &s]);
             }
         }
-        // .local/share/opencode queda RW dentro del HOME efimero (log, SQLite, storage)
-        // montando en RO solo auth.json y bin/ si existen en el host.
-        let _ = std::fs::create_dir_all(ephemeral_home.join(".local/share/opencode"));
-        let oc_auth = real_home_path.join(".local/share/opencode/auth.json");
-        if oc_auth.is_file() {
-            let s = oc_auth.to_string_lossy().to_string();
+        // Monta configuracion Cargo (mold/sccache) en solo lectura si existe.
+        let cargo_cfg = real_home_path.join(".cargo/config.toml");
+        if cargo_cfg.is_file() {
+            let s = cargo_cfg.to_string_lossy().to_string();
             b.args(["--ro-bind", &s, &s]);
+        }
+        // Monta caches de compilacion RW (sccache y CARGO_TARGET_DIR externo) para acelerar builds.
+        let sccache_dir = env::var("SCCACHE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| real_home_path.join(".cache/sccache"));
+        if sccache_dir.is_dir() {
+            let s = sccache_dir.to_string_lossy().to_string();
+            b.args(["--bind", &s, &s]);
+        }
+        if let Ok(target_dir) = env::var("CARGO_TARGET_DIR") {
+            let target_path = PathBuf::from(&target_dir);
+            if target_path.is_dir() && !target_path.starts_with(repo_path) {
+                let s = target_path.to_string_lossy().to_string();
+                b.args(["--bind", &s, &s]);
+            }
+        }
+        // .local/share/opencode queda RW dentro del HOME efimero (log, SQLite, storage)
+        // copiando credenciales OpenCode v1/v2 en copia aislada RW y montando bin/ RO.
+        let eph_oc_share = ephemeral_home.join(".local/share/opencode");
+        let _ = std::fs::create_dir_all(&eph_oc_share);
+        for fname in ["auth.json", "credentials.json", "opencode.db", "opencode.db-wal", "opencode.db-shm"] {
+            let src = real_home_path.join(".local/share/opencode").join(fname);
+            if src.is_file() {
+                let _ = std::fs::copy(&src, eph_oc_share.join(fname));
+            }
         }
         let oc_bin = real_home_path.join(".local/share/opencode/bin");
         if oc_bin.is_dir() {
@@ -267,6 +293,10 @@ fn build_opencode_command(
     } else {
         apply_safe_env(&mut b, Some(&eph_str));
     }
+    // Desactiva sccache dentro de bwrap para evitar fallos cross-namespace (os error 2).
+    b.env("RUSTC_WRAPPER", "");
+    b.env_remove("SCCACHE_DIR");
+    b.env_remove("SCCACHE_CACHE_SIZE");
 
     if let Some(parent) = repo_path.parent() {
         let parent_str = parent.to_string_lossy();
@@ -340,6 +370,10 @@ fn build_gate_command(
     b.args(["--chdir", &repo_str, "--", cmd_binary]);
     b.args(cmd_args);
     apply_safe_env(&mut b, None);
+    // Desactiva sccache dentro de bwrap para evitar fallos cross-namespace (os error 2).
+    b.env("RUSTC_WRAPPER", "");
+    b.env_remove("SCCACHE_DIR");
+    b.env_remove("SCCACHE_CACHE_SIZE");
     b.current_dir(repo_path)
         .process_group(0)
         .stdin(Stdio::null())
