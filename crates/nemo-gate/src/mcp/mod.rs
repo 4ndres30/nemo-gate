@@ -298,22 +298,26 @@ impl AppState {
         })?;
         let len = metadata.len();
 
-        let text = match self.policy_cache.get(POLICY_PATH) {
-            Some(cached) if cached.mtime == mtime && cached.len == len => cached.text.clone(),
-            _ => {
-                let text = std::fs::read_to_string(POLICY_PATH).map_err(|error| {
-                    GateError::PolicyDenied(format!("no se pudo leer {POLICY_PATH}: {error}"))
-                })?;
-                self.policy_cache.insert(
-                    POLICY_PATH.to_string(),
-                    CachedPolicy {
-                        text: text.clone(),
-                        mtime,
-                        len,
-                    },
-                );
-                text
-            }
+        let cached_text = self
+            .policy_cache
+            .get(POLICY_PATH)
+            .filter(|cached| cached.mtime == mtime && cached.len == len)
+            .map(|cached| cached.text.clone());
+        let text = if let Some(text) = cached_text {
+            text
+        } else {
+            let text = std::fs::read_to_string(POLICY_PATH).map_err(|error| {
+                GateError::PolicyDenied(format!("no se pudo leer {POLICY_PATH}: {error}"))
+            })?;
+            self.policy_cache.insert(
+                POLICY_PATH.to_string(),
+                CachedPolicy {
+                    text: text.clone(),
+                    mtime,
+                    len,
+                },
+            );
+            text
         };
         Policy::load_from_text(&text)
     }

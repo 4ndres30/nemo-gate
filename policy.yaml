@@ -8,6 +8,9 @@ allowed_repos:
   - name: "4ndres30/wa-silicio"
     local_path: "/home/javier-h/Proyectos/wa-silicio"
     auto_merge: true
+    allowed_env:
+      - "CLOUDFLARE_API_TOKEN"
+      - "CLOUDFLARE_ACCOUNT_ID"
 
   - name: "4ndres30/terapeutas-austral-app-V2.0"
     local_path: "/home/javier-h/Proyectos/terapeutas-austral-app-V2.0"
@@ -24,6 +27,9 @@ allowed_repos:
   - name: "4ndres30/silicio-hub"
     local_path: "/home/javier-h/Proyectos/silicio-hub"
     auto_merge: false
+    allowed_env:
+      - "CLOUDFLARE_API_TOKEN"
+      - "CLOUDFLARE_ACCOUNT_ID"
 
   - name: "4ndres30/nex-gpu-silicon"
     local_path: "/home/javier-h/Proyectos/nex-gpu-silicon"
