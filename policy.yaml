@@ -12,6 +12,18 @@ allowed_repos:
       - "CLOUDFLARE_API_TOKEN"
       - "CLOUDFLARE_ACCOUNT_ID"
 
+  - name: "4ndres30/wa-silicio-ui"
+    local_path: "/home/javier-h/Proyectos/wa-silicio-ui"
+    auto_merge: true
+
+  - name: "4ndres30/wa-nemo-bot"
+    local_path: "/home/javier-h/Proyectos/wa-nemo-bot"
+    auto_merge: true
+
+  - name: "4ndres30/mp-silicio"
+    local_path: "/home/javier-h/Proyectos/mp-silicio"
+    auto_merge: true
+
   - name: "4ndres30/terapeutas-austral-app-V2.0"
     local_path: "/home/javier-h/Proyectos/terapeutas-austral-app-V2.0"
     auto_merge: false
