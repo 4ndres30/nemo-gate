@@ -158,9 +158,18 @@ fn bwrap_available() -> bool {
     Path::new("/usr/bin/bwrap").exists()
 }
 
-/// Aplica `env_clear()` y reinyecta solo variables seguras de entorno de desarrollo
-/// (jamas `NEMO_GATE_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, `GIT_TOKEN` ni `AWS_*`).
-fn apply_safe_env(cmd: &mut Command, override_home: Option<&str>) {
+/// Resuelve variables de entorno seguras: las siempre permitidas (`SAFE_VARS`)
+/// mas las de `extra_allowed` que no esten prohibidas mediante
+/// `is_forbidden_env_var`, usando `lookup` para obtener el valor de cada clave.
+/// Devuelve pares `(clave, valor)` listos para inyectar en un `Command`.
+fn resolve_safe_env_with<F>(
+    extra_allowed: &[String],
+    override_home: Option<&str>,
+    mut lookup: F,
+) -> Vec<(String, String)>
+where
+    F: FnMut(&str) -> Option<String>,
+{
     const SAFE_VARS: &[&str] = &[
         "PATH",
         "USER",
@@ -179,16 +188,34 @@ fn apply_safe_env(cmd: &mut Command, override_home: Option<&str>) {
         "XDG_CACHE_HOME",
         "NVIDIA_API_KEY",
     ];
-    cmd.env_clear();
+    let mut out: Vec<(String, String)> = Vec::new();
     for key in SAFE_VARS {
-        if let Ok(val) = env::var(key) {
-            cmd.env(key, val);
+        if let Some(val) = lookup(key) {
+            out.push((key.to_string(), val));
+        }
+    }
+    for key in extra_allowed {
+        if !nemo_core::policy::is_forbidden_env_var(key) {
+            if let Some(val) = lookup(key) {
+                out.push((key.clone(), val));
+            }
         }
     }
     if let Some(home) = override_home {
-        cmd.env("HOME", home);
-    } else if let Ok(home) = env::var("HOME") {
-        cmd.env("HOME", home);
+        out.push(("HOME".to_string(), home.to_string()));
+    } else if let Some(home) = lookup("HOME") {
+        out.push(("HOME".to_string(), home));
+    }
+    out
+}
+
+/// Aplica `env_clear()` y reinyecta solo variables seguras de entorno de desarrollo
+/// (jamas `NEMO_GATE_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, `GIT_TOKEN` ni `AWS_*`).
+fn apply_safe_env(cmd: &mut Command, extra_allowed: &[String], override_home: Option<&str>) {
+    cmd.env_clear();
+    for (key, val) in resolve_safe_env_with(extra_allowed, override_home, |k| env::var(k).ok())
+    {
+        cmd.env(key, val);
     }
 }
 
@@ -203,6 +230,7 @@ fn build_opencode_command(
     repo_path: &Path,
     ephemeral_home: &Path,
     prompt: &str,
+    extra_allowed: &[String],
 ) -> Result<Command, GateError> {
     if !bwrap_available() {
         return Err(GateError::PolicyDenied(
@@ -289,9 +317,9 @@ fn build_opencode_command(
             let s = oc_bin.to_string_lossy().to_string();
             b.args(["--ro-bind", &s, &s]);
         }
-        apply_safe_env(&mut b, Some(&real_home));
+        apply_safe_env(&mut b, extra_allowed, Some(&real_home));
     } else {
-        apply_safe_env(&mut b, Some(&eph_str));
+        apply_safe_env(&mut b, extra_allowed, Some(&eph_str));
     }
     // Desactiva sccache dentro de bwrap para evitar fallos cross-namespace (os error 2).
     b.env("RUSTC_WRAPPER", "");
@@ -369,7 +397,7 @@ fn build_gate_command(
 
     b.args(["--chdir", &repo_str, "--", cmd_binary]);
     b.args(cmd_args);
-    apply_safe_env(&mut b, None);
+    apply_safe_env(&mut b, &[], None);
     // Desactiva sccache dentro de bwrap para evitar fallos cross-namespace (os error 2).
     b.env("RUSTC_WRAPPER", "");
     b.env_remove("SCCACHE_DIR");
@@ -380,6 +408,17 @@ fn build_gate_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     Ok(b)
+}
+
+/// Reemplaza cada aparicion de `secrets` (longitud >= 4) en `input` por `[REDACTED]`.
+fn redact_secrets(input: &str, secrets: &[String]) -> String {
+    let mut out = input.to_string();
+    for secret in secrets {
+        if secret.len() >= 4 {
+            out = out.replace(secret.as_str(), "[REDACTED]");
+        }
+    }
+    out
 }
 
 /// Valida un argv de `.nemo/gates.yaml` contra una allowlist estricta de binarios.
@@ -557,7 +596,7 @@ impl AppState {
 
         let (_cancel_tx, cancel_rx) = oneshot::channel::<()>();
         let (ok, exit_code, stdout, stderr, truncated, _effective) =
-            Self::run_child_bounded(child, TIMEOUT_SECS, LOCAL_GATE_MAX_TAIL_BYTES, cancel_rx)
+            Self::run_child_bounded(child, TIMEOUT_SECS, LOCAL_GATE_MAX_TAIL_BYTES, &[], cancel_rx)
                 .await?;
 
         to_value(RunLocalGateResult {
@@ -577,6 +616,7 @@ impl AppState {
         mut child: tokio::process::Child,
         timeout_secs: u64,
         max_tail_bytes: usize,
+        extra_allowed: &[String],
         mut cancel_rx: oneshot::Receiver<()>,
     ) -> Result<(bool, Option<i32>, String, String, bool, u64), GateError> {
         let pgid = child.id().and_then(|p| i32::try_from(p).ok()).unwrap_or(0);
@@ -651,6 +691,14 @@ impl AppState {
                 .unwrap_or_default();
         let truncated = stdout_trunc || stderr_trunc;
 
+        // Redactar valores de variables de entorno permitidas en la salida capturada.
+        let secret_values: Vec<String> = extra_allowed
+            .iter()
+            .filter_map(|name| env::var(name).ok())
+            .collect();
+        let stdout_str = redact_secrets(&stdout_str, &secret_values);
+        let stderr_str = redact_secrets(&stderr_str, &secret_values);
+
         match outcome {
             Some(status) => Ok((
                 status.success(),
@@ -678,6 +726,12 @@ impl AppState {
         let repo_root = policy
             .local_path(&slug)
             .ok_or_else(|| GateError::PolicyDenied(format!("repo sin local_path: {}", slug.as_str())))?;
+
+        let extra_allowed = policy
+            .allowed_repos
+            .get(slug.as_str())
+            .map(|rp| rp.allowed_env.clone())
+            .unwrap_or_default();
 
         for path in &p.allowed_files {
             if Path::new(path)
@@ -780,7 +834,7 @@ impl AppState {
         let base_head = git_cli::git_rev_parse_head(Path::new(repo_root)).unwrap_or_default();
         let pre_snapshot = Self::snapshot_dirty_hashes(repo_root)?;
 
-        let mut cmd = build_opencode_command(Path::new(repo_root), &ephemeral_home, &full_prompt)?;
+        let mut cmd = build_opencode_command(Path::new(repo_root), &ephemeral_home, &full_prompt, &extra_allowed)?;
         let child = cmd.kill_on_drop(true).spawn().map_err(|error| {
             GateError::OcBootMiss(format!("no se pudo iniciar opencode en bwrap: {error}"))
         })?;
@@ -818,6 +872,7 @@ impl AppState {
             let policy_bg = policy.clone();
             let allowed_bg = p.allowed_files.clone();
             let auto_rollback_bg = p.auto_rollback;
+            let extra_allowed_bg = extra_allowed.clone();
             let jobs_bg = Arc::clone(&self.opencode_jobs);
             let job_id_bg = job_id.clone();
             let cancelled_bg = Arc::clone(&self.opencode_cancelled);
@@ -828,6 +883,7 @@ impl AppState {
                     child,
                     timeout_secs,
                     OPENCODE_MAX_TAIL_BYTES,
+                    &extra_allowed_bg,
                     cancel_rx,
                 )
                 .await;
@@ -940,7 +996,7 @@ impl AppState {
         // Modo sincrono: mantiene RAII guard y preserva stdout/stderr/exit_code aunque falle.
         let _guard = guard;
         let (ok, exit_code, stdout, stderr, truncated, effective_timeout_secs) =
-            Self::run_child_bounded(child, timeout_secs, OPENCODE_MAX_TAIL_BYTES, cancel_rx)
+            Self::run_child_bounded(child, timeout_secs, OPENCODE_MAX_TAIL_BYTES, &extra_allowed, cancel_rx)
                 .await?;
 
         let audit = Self::audit_and_delta_rollback(
@@ -1369,5 +1425,63 @@ impl AppState {
             violation,
             rolled_back: must_rollback,
         }
+    }
+}
+
+#[cfg(test)]
+mod env_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_safe_env_with_filtra_prohibidas() {
+        let extra = vec![
+            "GITHUB_TOKEN".to_string(),
+            "NEMO_GATE_TOKEN".to_string(),
+            "AWS_SECRET".to_string(),
+            "CLOUDFLARE_API_TOKEN".to_string(),
+            "".to_string(),
+            "BAD=VAL".to_string(),
+        ];
+        let env = resolve_safe_env_with(&extra, None, |k| match k {
+            "PATH" => Some("/bin".to_string()),
+            "CLOUDFLARE_API_TOKEN" => Some("tok1234".to_string()),
+            _ => None,
+        });
+        let keys: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+        assert!(keys.contains(&"PATH"));
+        assert!(keys.contains(&"CLOUDFLARE_API_TOKEN"));
+        assert!(!keys.contains(&"GITHUB_TOKEN"));
+        assert!(!keys.contains(&"NEMO_GATE_TOKEN"));
+        assert!(!keys.contains(&"AWS_SECRET"));
+    }
+
+    #[test]
+    fn resolve_safe_env_with_override_home_gana() {
+        let env = resolve_safe_env_with(&[], Some("/tmp/override-home"), |k| {
+            if k == "HOME" {
+                Some("/home/real".to_string())
+            } else {
+                None
+            }
+        });
+        let home: Option<&str> = env
+            .iter()
+            .find(|(k, _)| k == "HOME")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(home, Some("/tmp/override-home"));
+    }
+
+    #[test]
+    fn redact_secrets_oculta_largos_y_deja_cortos() {
+        let secrets = vec![
+            "TOKEN1234".to_string(),
+            "ab".to_string(),
+            "X".to_string(),
+        ];
+        let out = redact_secrets("valor=TOKEN1234 y ab y X", &secrets);
+        assert!(out.contains("[REDACTED]"));
+        assert!(!out.contains("TOKEN1234"));
+        assert!(out.contains("ab"));
+        assert!(out.contains("X"));
     }
 }

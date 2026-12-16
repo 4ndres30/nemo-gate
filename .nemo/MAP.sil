@@ -10,7 +10,7 @@ target_silicon = lto=thin, target-cpu=native
 crates/nemo-core/src/lib.rs | crate root y re-exports del nucleo | Policy, RepoIndex, GateError, git_cli
 crates/nemo-core/src/error.rs | errores tipados con codigos E_* | GateError, GateError::code
 crates/nemo-core/src/types.rs | tipos de dominio y mascaras de puertas | RepoSlug, PrNumber, Sha40, GateMask, AuditSnapshot, Verdict
-crates/nemo-core/src/policy.rs | motor de politica per-repo, read_only, forbidden, path safety | Policy, RepoStatus, check_writable, resolve_safe_path, check_forbidden, check_domains, check_limits
+crates/nemo-core/src/policy.rs | motor de politica per-repo, read_only, forbidden, allowed_env, path safety | Policy, RepoStatus, is_forbidden_env_var, check_writable, resolve_safe_path, check_forbidden, check_domains, check_limits
 crates/nemo-core/src/git_cli.rs | wrappers git sin shell, parser porcelain v2 y numstat | local_sync_state, parse_porcelain_v2_paths, parse_numstat, count_untracked_text_lines, resolve_diff_stat
 crates/nemo-core/src/index.rs | indice invertido en memoria con aceleracion SIMD | RepoIndex, RepoIndex::build, RepoIndex::search
 

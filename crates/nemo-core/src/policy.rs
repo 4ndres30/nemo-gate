@@ -35,6 +35,8 @@ struct RepoEntry {
     pub human_gate_paths: Vec<String>,
     #[serde(default)]
     pub mutually_exclusive_domains: Vec<Vec<String>>,
+    #[serde(default)]
+    pub allowed_env: Vec<String>,
 }
 
 /// Politica por repositorio compilada.
@@ -46,6 +48,7 @@ pub struct RepoPolicy {
     pub status: RepoStatus,
     pub human_gate: GlobSet,
     pub exclusive_domains: Vec<Vec<String>>,
+    pub allowed_env: Vec<String>,
 }
 
 /// Limites de auto-merge del fichero de politica.
@@ -92,6 +95,25 @@ fn compile_globset(patterns: &[String], label: &str) -> Result<GlobSet, GateErro
     builder.build().map_err(|error| {
         GateError::PolicyDenied(format!("no se pudo compilar globs {label}: {error}"))
     })
+}
+
+/// Devuelve true si `name` es una variable de entorno prohibida (case-insensitive):
+/// vacia, contiene `=`, `NEMO_GATE_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, `GIT_TOKEN`,
+/// `LD_PRELOAD`, `LD_LIBRARY_PATH` o prefijo `AWS_`.
+pub fn is_forbidden_env_var(name: &str) -> bool {
+    let upper = name.to_uppercase();
+    if upper.is_empty() || upper.contains('=') {
+        return true;
+    }
+    matches!(
+        upper.as_str(),
+        "NEMO_GATE_TOKEN"
+            | "GITHUB_TOKEN"
+            | "GH_TOKEN"
+            | "GIT_TOKEN"
+            | "LD_PRELOAD"
+            | "LD_LIBRARY_PATH"
+    ) || upper.starts_with("AWS_")
 }
 
 fn normalize_lexical_abs(raw: &str, label: &str) -> Result<PathBuf, GateError> {
@@ -205,6 +227,15 @@ impl Policy {
                 seen_paths.push((slug.as_str().to_string(), norm));
             }
 
+            for env_name in &entry.allowed_env {
+                if is_forbidden_env_var(env_name) {
+                    return Err(GateError::PolicyDenied(format!(
+                        "variable de entorno prohibida en '{}': {env_name}",
+                        slug.as_str()
+                    )));
+                }
+            }
+
             let human_gate = compile_globset(&entry.human_gate_paths, "human-gate")?;
             allowed_repos.insert(
                 slug.as_str().to_string(),
@@ -215,6 +246,7 @@ impl Policy {
                     status: entry.status,
                     human_gate,
                     exclusive_domains: entry.mutually_exclusive_domains.clone(),
+                    allowed_env: entry.allowed_env.clone(),
                 },
             );
         }
@@ -728,5 +760,57 @@ forbidden_paths: []
             Ok(_) => unreachable!("esperaba E_POLICY_DENIED por escape con .."),
         };
         assert_eq!(err.code(), "E_POLICY_DENIED");
+    }
+
+    #[test]
+    fn allowed_env_carga_valida_y_copia_en_repo_policy() {
+        let text = r#"
+version: 1
+allowed_repos:
+  - name: "owner/name"
+    allowed_env:
+      - "CLOUDFLARE_API_TOKEN"
+      - "CLOUDFLARE_ACCOUNT_ID"
+auto_merge_limits:
+  max_lines: 10
+  max_files: 2
+  allowed_branch_prefixes: []
+forbidden_paths: []
+"#;
+        let policy = require_ok(Policy::load_from_text(text));
+        let slug = require_ok(RepoSlug::new("owner/name"));
+        assert_eq!(
+            policy
+                .allowed_repos
+                .get(slug.as_str())
+                .map(|rp| rp.allowed_env.clone()),
+            Some(vec![
+                "CLOUDFLARE_API_TOKEN".to_string(),
+                "CLOUDFLARE_ACCOUNT_ID".to_string()
+            ])
+        );
+    }
+
+    #[test]
+    fn allowed_env_rechaza_prohibidas_con_e_policy_denied() {
+        for bad in ["GITHUB_TOKEN", "NEMO_GATE_TOKEN", "AWS_SECRET"] {
+            let text = format!(
+                r#"
+version: 1
+allowed_repos:
+  - name: "owner/name"
+    allowed_env:
+      - "{bad}"
+auto_merge_limits:
+  max_lines: 10
+  max_files: 2
+  allowed_branch_prefixes: []
+forbidden_paths: []
+"#
+            );
+            let res = Policy::load_from_text(&text);
+        assert!(res.is_err());
+            if let Err(err) = res { assert_eq!(err.code(), "E_POLICY_DENIED"); }
+        }
     }
 }
