@@ -44,14 +44,16 @@ crates/nemo-gate/src/mcp/gates.rs | handlers de politica, auditoria, PR gates, v
 crates/nemo-gate/src/mcp/fs_tools.rs | handlers de arbol, lectura, listado, busqueda, sync y MAP.sil | tool_repo_tree, tool_file_read, tool_repos_list, tool_repo_search, tool_repo_sync_diff, tool_read_ai_map
 crates/nemo-gate/src/mcp/host_cmd.rs | ejecutor de comandos controlados del host sin shell con allowlist cerrada | host_cmd_tool_schema, handle_host_cmd, HostCmdAction
 crates/nemo-gate/src/mcp/host_status.rs | telemetria de solo lectura del host via /sys y /proc sin despertar GPU | host_status_tool_schema, collect_host_status, handle_host_status
+crates/nemo-gate/src/mcp/meta_graph.rs | auditoria de solo lectura Meta Graph API y WABA sin exponer secretos | meta_graph_tool_schema, handle_meta_graph, MetaGraphAction
 crates/nemo-gate/src/mcp/opencode.rs | puertas locales cargo, dispatch OpenCode, bwrap, cancelacion PGID y auditoria delta | tool_run_local_gate, tool_dispatch_opencode, tool_opencode_job_status, tool_opencode_job_cancel, audit_git_changes
 crates/nemo-gate/src/mcp/tests.rs | bateria de tests unitarios e integrados de handlers MCP | es_bearer_scheme
 
 @edges
 nemo-gate/main -> nemo-gate/http, nemo-gate/mcp/mod, nemo-gate/github
 nemo-gate/http -> nemo-gate/mcp/mod, nemo-gate/oauth
-nemo-gate/mcp/mod -> nemo-gate/mcp/{schema,gates,fs_tools,host_cmd,host_status,opencode}, nemo-gate/mcp_tools, nemo-gate/repo_ops, nemo-compute/mcp
+nemo-gate/mcp/mod -> nemo-gate/mcp/{schema,gates,fs_tools,host_cmd,host_status,meta_graph,opencode}, nemo-gate/mcp_tools, nemo-gate/repo_ops, nemo-compute/mcp
 nemo-gate/mcp/{gates,fs_tools,host_cmd,opencode} -> nemo-core/{policy,git_cli,types,index,error}, nemo-gate/github
+nemo-gate/mcp/meta_graph -> nemo-core/error
 nemo-core/index -> nex0-kernels/simd
 nemo-compute/{binary,math,sim} -> nex0-kernels/simd
 
