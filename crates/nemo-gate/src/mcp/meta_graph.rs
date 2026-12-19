@@ -1,17 +1,20 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! Auditoría de solo lectura de Meta Graph API y WhatsApp Business Platform (WABA).
-//! Lee credenciales estrictamente desde variables de entorno del host (`META_*`) y nunca
-//! expone secretos (`META_SYSTEM_USER_TOKEN`, `META_APP_SECRET`) en respuestas ni errores.
+//! Resuelve credenciales desde variables de entorno (`META_*` / fallback `WA_*`) o desde
+//! `~/.config/wa-silicio/meta.env` (override con `META_ENV_FILE`) estrictamente en memoria,
+//! sin exponer secretos en respuestas ni errores.
 
 use nemo_core::error::GateError;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::env;
+use std::fs;
+use std::path::PathBuf;
 use std::time::Duration;
 
 const GRAPH_BASE: &str = "https://graph.facebook.com";
-const DEFAULT_GRAPH_VERSION: &str = "v23.0";
+const DEFAULT_GRAPH_VERSION: &str = "v27.0";
 const HTTP_TIMEOUT_SECS: u64 = 15;
 const DEFAULT_TEMPLATE_LIMIT: u16 = 50;
 const MAX_TEMPLATE_LIMIT: u16 = 100;
@@ -64,15 +67,15 @@ pub fn meta_graph_tool_schema() -> Value {
                 },
                 "app_id": {
                     "type": "string",
-                    "description": "ID numérico de la app de Meta (opcional; por defecto usa META_APP_ID)."
+                    "description": "ID numérico de la app de Meta (opcional; por defecto usa META_APP_ID / WA_APP_ID)."
                 },
                 "business_id": {
                     "type": "string",
-                    "description": "ID numérico del Business Manager (opcional; por defecto usa META_BUSINESS_ID)."
+                    "description": "ID numérico del Business Manager (opcional; por defecto usa META_BUSINESS_ID / WA_BUSINESS_ID)."
                 },
                 "waba_id": {
                     "type": "string",
-                    "description": "ID numérico de la cuenta WhatsApp Business (opcional; por defecto usa META_WABA_ID)."
+                    "description": "ID numérico de la cuenta WhatsApp Business (opcional; por defecto usa META_WABA_ID / WA_WABA_ID)."
                 },
                 "limit": {
                     "type": "integer",
@@ -92,6 +95,62 @@ fn non_empty_env(key: &str) -> Option<String> {
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
+}
+
+fn default_meta_env_path() -> Option<PathBuf> {
+    if let Some(explicit) = non_empty_env("META_ENV_FILE") {
+        return Some(PathBuf::from(explicit));
+    }
+    non_empty_env("HOME").map(|home| PathBuf::from(home).join(".config/wa-silicio/meta.env"))
+}
+
+fn parse_env_file_value(content: &str, keys: &[&str]) -> Option<String> {
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").map(str::trim).unwrap_or(line);
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let k = k.trim();
+        if !keys.contains(&k) {
+            continue;
+        }
+        let mut val = v.trim();
+        if val.len() >= 2
+            && ((val.starts_with('"') && val.ends_with('"'))
+                || (val.starts_with('\'') && val.ends_with('\'')))
+        {
+            val = &val[1..val.len() - 1];
+        }
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+fn resolve_setting(keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(val) = non_empty_env(key) {
+            return Some(val);
+        }
+    }
+    let path = default_meta_env_path()?;
+    let content = fs::read_to_string(path).ok()?;
+    parse_env_file_value(&content, keys)
+}
+
+fn require_setting(label: &str, keys: &[&str]) -> Result<String, GateError> {
+    resolve_setting(keys).ok_or_else(|| {
+        GateError::PolicyDenied(format!(
+            "E_META_CONFIG: falta {label} (claves buscadas: {}) en entorno o ~/.config/wa-silicio/meta.env",
+            keys.join(", ")
+        ))
+    })
 }
 
 fn validate_numeric_id<'a>(field: &str, value: &'a str) -> Result<&'a str, GateError> {
@@ -131,7 +190,7 @@ fn validate_graph_version(raw: &str) -> Result<String, GateError> {
 }
 
 fn resolve_graph_version() -> Result<String, GateError> {
-    match non_empty_env("META_GRAPH_VERSION") {
+    match resolve_setting(&["META_GRAPH_VERSION", "WA_GRAPH_VERSION"]) {
         Some(v) => validate_graph_version(&v),
         None => Ok(DEFAULT_GRAPH_VERSION.to_string()),
     }
@@ -202,21 +261,24 @@ async fn graph_get(
     Ok(parsed)
 }
 
-fn require_env(key: &str) -> Result<String, GateError> {
-    non_empty_env(key).ok_or_else(|| {
-        GateError::PolicyDenied(format!(
-            "E_META_CONFIG: falta variable de entorno {key} en el servicio nemo-gate"
-        ))
-    })
-}
-
-fn resolve_id_or_env(explicit: Option<&str>, env_key: &str, field: &str) -> Result<String, GateError> {
+fn resolve_id_or_setting(
+    explicit: Option<&str>,
+    label: &str,
+    keys: &[&str],
+    field: &str,
+) -> Result<String, GateError> {
     if let Some(val) = explicit {
         return Ok(validate_numeric_id(field, val)?.to_string());
     }
-    let from_env = require_env(env_key)?;
+    let from_env = require_setting(label, keys)?;
     Ok(validate_numeric_id(field, &from_env)?.to_string())
 }
+
+const TOKEN_KEYS: &[&str] = &["META_SYSTEM_USER_TOKEN", "WA_ACCESS_TOKEN"];
+const APP_ID_KEYS: &[&str] = &["META_APP_ID", "WA_APP_ID", "APP_ID"];
+const APP_SECRET_KEYS: &[&str] = &["META_APP_SECRET", "WA_APP_SECRET"];
+const BUSINESS_ID_KEYS: &[&str] = &["META_BUSINESS_ID", "WA_BUSINESS_ID"];
+const WABA_ID_KEYS: &[&str] = &["META_WABA_ID", "WA_WABA_ID", "WABA_ID"];
 
 /// Despachador principal de `meta_graph`.
 pub async fn handle_meta_graph(params: Value) -> Result<Value, GateError> {
@@ -226,16 +288,17 @@ pub async fn handle_meta_graph(params: Value) -> Result<Value, GateError> {
     let version = resolve_graph_version()?;
 
     if parsed.action == MetaGraphAction::ConfigStatus {
+        let meta_env_file_exists = default_meta_env_path().is_some_and(|p| p.is_file());
         return Ok(json!({
             "action": "config_status",
             "graph_version": version,
-            "env_present": {
-                "META_SYSTEM_USER_TOKEN": non_empty_env("META_SYSTEM_USER_TOKEN").is_some(),
-                "META_APP_ID": non_empty_env("META_APP_ID").is_some(),
-                "META_APP_SECRET": non_empty_env("META_APP_SECRET").is_some(),
-                "META_BUSINESS_ID": non_empty_env("META_BUSINESS_ID").is_some(),
-                "META_WABA_ID": non_empty_env("META_WABA_ID").is_some(),
-                "META_GRAPH_VERSION": non_empty_env("META_GRAPH_VERSION").is_some(),
+            "meta_env_file_exists": meta_env_file_exists,
+            "resolved": {
+                "token": resolve_setting(TOKEN_KEYS).is_some(),
+                "app_id": resolve_setting(APP_ID_KEYS).is_some(),
+                "app_secret": resolve_setting(APP_SECRET_KEYS).is_some(),
+                "business_id": resolve_setting(BUSINESS_ID_KEYS).is_some(),
+                "waba_id": resolve_setting(WABA_ID_KEYS).is_some(),
             }
         }));
     }
@@ -245,9 +308,10 @@ pub async fn handle_meta_graph(params: Value) -> Result<Value, GateError> {
     match parsed.action {
         MetaGraphAction::ConfigStatus => unreachable!(),
         MetaGraphAction::DebugToken => {
-            let sys_token = require_env("META_SYSTEM_USER_TOKEN")?;
-            let app_id = resolve_id_or_env(parsed.app_id.as_deref(), "META_APP_ID", "app_id")?;
-            let app_secret = require_env("META_APP_SECRET")?;
+            let sys_token = require_setting("token Meta", TOKEN_KEYS)?;
+            let app_id =
+                resolve_id_or_setting(parsed.app_id.as_deref(), "app_id", APP_ID_KEYS, "app_id")?;
+            let app_secret = require_setting("app_secret", APP_SECRET_KEYS)?;
             let app_token = format!("{app_id}|{app_secret}");
             let secrets = [sys_token.as_str(), app_secret.as_str(), app_token.as_str()];
             let url = format!("{GRAPH_BASE}/{version}/debug_token");
@@ -267,8 +331,9 @@ pub async fn handle_meta_graph(params: Value) -> Result<Value, GateError> {
             }))
         }
         MetaGraphAction::AppInspect => {
-            let app_id = resolve_id_or_env(parsed.app_id.as_deref(), "META_APP_ID", "app_id")?;
-            let app_secret = require_env("META_APP_SECRET")?;
+            let app_id =
+                resolve_id_or_setting(parsed.app_id.as_deref(), "app_id", APP_ID_KEYS, "app_id")?;
+            let app_secret = require_setting("app_secret", APP_SECRET_KEYS)?;
             let app_token = format!("{app_id}|{app_secret}");
             let secrets = [app_secret.as_str(), app_token.as_str()];
 
@@ -297,15 +362,15 @@ pub async fn handle_meta_graph(params: Value) -> Result<Value, GateError> {
             }))
         }
         MetaGraphAction::WabaStatus => {
-            let sys_token = require_env("META_SYSTEM_USER_TOKEN")?;
+            let sys_token = require_setting("token Meta", TOKEN_KEYS)?;
             let secrets = [sys_token.as_str()];
             let explicit_waba = parsed
                 .waba_id
                 .as_deref()
                 .map(|v| validate_numeric_id("waba_id", v).map(str::to_string))
                 .transpose()?;
-            let env_waba = non_empty_env("META_WABA_ID")
-                .map(|v| validate_numeric_id("META_WABA_ID", &v).map(str::to_string))
+            let env_waba = resolve_setting(WABA_ID_KEYS)
+                .map(|v| validate_numeric_id("waba_id", &v).map(str::to_string))
                 .transpose()?;
             let resolved_waba = explicit_waba.or(env_waba);
 
@@ -343,12 +408,14 @@ pub async fn handle_meta_graph(params: Value) -> Result<Value, GateError> {
                 }));
             }
 
-            let business_id = resolve_id_or_env(
+            let business_id = resolve_id_or_setting(
                 parsed.business_id.as_deref(),
-                "META_BUSINESS_ID",
+                "business_id",
+                BUSINESS_ID_KEYS,
                 "business_id",
             )?;
-            let url = format!("{GRAPH_BASE}/{version}/{business_id}/owned_whatsapp_business_accounts");
+            let url =
+                format!("{GRAPH_BASE}/{version}/{business_id}/owned_whatsapp_business_accounts");
             let accounts = graph_get(
                 &client,
                 &url,
@@ -368,8 +435,13 @@ pub async fn handle_meta_graph(params: Value) -> Result<Value, GateError> {
             }))
         }
         MetaGraphAction::WabaWebhooks => {
-            let sys_token = require_env("META_SYSTEM_USER_TOKEN")?;
-            let waba_id = resolve_id_or_env(parsed.waba_id.as_deref(), "META_WABA_ID", "waba_id")?;
+            let sys_token = require_setting("token Meta", TOKEN_KEYS)?;
+            let waba_id = resolve_id_or_setting(
+                parsed.waba_id.as_deref(),
+                "waba_id",
+                WABA_ID_KEYS,
+                "waba_id",
+            )?;
             let secrets = [sys_token.as_str()];
             let url = format!("{GRAPH_BASE}/{version}/{waba_id}/subscribed_apps");
             let subscribed_apps = graph_get(&client, &url, &sys_token, &[], &secrets).await?;
@@ -381,8 +453,13 @@ pub async fn handle_meta_graph(params: Value) -> Result<Value, GateError> {
             }))
         }
         MetaGraphAction::TemplatesList => {
-            let sys_token = require_env("META_SYSTEM_USER_TOKEN")?;
-            let waba_id = resolve_id_or_env(parsed.waba_id.as_deref(), "META_WABA_ID", "waba_id")?;
+            let sys_token = require_setting("token Meta", TOKEN_KEYS)?;
+            let waba_id = resolve_id_or_setting(
+                parsed.waba_id.as_deref(),
+                "waba_id",
+                WABA_ID_KEYS,
+                "waba_id",
+            )?;
             let limit = parsed
                 .limit
                 .unwrap_or(DEFAULT_TEMPLATE_LIMIT)
@@ -440,9 +517,23 @@ mod tests {
 
     #[test]
     fn graph_version_validation_works() {
-        assert_eq!(validate_graph_version("v23.0").ok().as_deref(), Some("v23.0"));
-        assert!(validate_graph_version("23.0").is_err());
-        assert!(validate_graph_version("v23.0/../evil").is_err());
+        assert_eq!(validate_graph_version("v27.0").ok().as_deref(), Some("v27.0"));
+        assert!(validate_graph_version("27.0").is_err());
+        assert!(validate_graph_version("v27.0/../evil").is_err());
+    }
+
+    #[test]
+    fn parse_env_file_supports_quotes_and_export() {
+        let sample = "# comment\nexport WA_ACCESS_TOKEN=\"tok_123\"\nWA_APP_SECRET='sec_456'\n";
+        assert_eq!(
+            parse_env_file_value(sample, TOKEN_KEYS).as_deref(),
+            Some("tok_123")
+        );
+        assert_eq!(
+            parse_env_file_value(sample, APP_SECRET_KEYS).as_deref(),
+            Some("sec_456")
+        );
+        assert_eq!(parse_env_file_value(sample, BUSINESS_ID_KEYS), None);
     }
 
     #[test]
@@ -460,7 +551,8 @@ mod tests {
         assert!(res.is_ok());
         if let Ok(val) = res {
             assert_eq!(val["action"], "config_status");
-            assert!(val["env_present"].is_object());
+            assert_eq!(val["graph_version"], "v27.0");
+            assert!(val["resolved"].is_object());
         }
     }
 }
