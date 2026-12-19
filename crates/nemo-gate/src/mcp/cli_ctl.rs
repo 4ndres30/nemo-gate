@@ -38,6 +38,7 @@ const BLOCKED_VERBS: &[&str] = &[
     "kill",
     "terminate",
     "revoke",
+    "logout",
 ];
 
 const BLOCKED_FLAGS: &[&str] = &[
@@ -80,6 +81,7 @@ pub enum CliTarget {
     Gh,
     Docker,
     Gitleaks,
+    Tailscale,
 }
 
 impl CliTarget {
@@ -94,6 +96,7 @@ impl CliTarget {
             Self::Gh => "gh",
             Self::Docker => "docker",
             Self::Gitleaks => "gitleaks",
+            Self::Tailscale => "tailscale",
         }
     }
 }
@@ -134,7 +137,7 @@ pub struct CliCtlResult {
 pub fn cli_ctl_tool_schema() -> Value {
     serde_json::json!({
         "name": "cli_ctl",
-        "description": "Ejecutor controlado sin shell para CLIs del host (inventory, supabase, gam, gcloud, cloudflared, wrangler, gh, docker, gitleaks) con redaccion de secretos y bloqueo de subcomandos destructivos",
+        "description": "Ejecutor controlado sin shell para CLIs del host (inventory, supabase, gam, gcloud, cloudflared, wrangler, gh, docker, gitleaks, tailscale) con redaccion de secretos y bloqueo de subcomandos destructivos",
         "inputSchema": {
             "type": "object",
             "required": ["cli"],
@@ -150,7 +153,8 @@ pub fn cli_ctl_tool_schema() -> Value {
                         "wrangler",
                         "gh",
                         "docker",
-                        "gitleaks"
+                        "gitleaks",
+                        "tailscale"
                     ]
                 },
                 "args": {
