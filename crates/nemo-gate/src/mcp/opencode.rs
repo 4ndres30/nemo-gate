@@ -341,6 +341,36 @@ fn build_opencode_command(
     Ok(b)
 }
 
+/// Resuelve un binario auxiliar de Rust (`sccache`, `cargo-nextest`, etc.) en el host.
+fn resolve_host_cargo_bin(name: &str) -> Option<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(home) = env::var("HOME") {
+        let h = PathBuf::from(home);
+        dirs.push(h.join(".cargo/bin"));
+        dirs.push(h.join(".local/bin"));
+    }
+    dirs.push(PathBuf::from("/usr/local/bin"));
+    dirs.push(PathBuf::from("/usr/bin"));
+    for dir in dirs {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Resuelve el directorio persistente de cache para `sccache` y lo crea si no existe.
+fn ensure_sccache_dir() -> Option<PathBuf> {
+    let dir = env::var("SCCACHE_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var("HOME").ok().map(|h| PathBuf::from(h).join(".cache/sccache")))?;
+    let _ = std::fs::create_dir_all(&dir);
+    if dir.is_dir() { Some(dir) } else { None }
+}
+
 /// Construye el `Command` para ejecutar una puerta local dentro de `bwrap` fail-closed.
 fn build_gate_command(
     repo_path: &Path,
@@ -381,27 +411,39 @@ fn build_gate_command(
 
     if let Ok(home) = env::var("HOME") {
         let home_path = PathBuf::from(&home);
-        for rel in [".cargo", ".cache/sccache"] {
-            let dir = home_path.join(rel);
-            if dir.is_dir() {
-                let s = dir.to_string_lossy().to_string();
-                b.args(["--bind", &s, &s]);
-            }
+        let cargo_dir = home_path.join(".cargo");
+        if cargo_dir.is_dir() {
+            let s = cargo_dir.to_string_lossy().to_string();
+            b.args(["--bind", &s, &s]);
         }
     }
-    if let Ok(sccache_dir) = env::var("SCCACHE_DIR") {
-        if Path::new(&sccache_dir).is_dir() {
-            b.args(["--bind", &sccache_dir, &sccache_dir]);
-        }
+    let sccache_bin = resolve_host_cargo_bin("sccache");
+    let sccache_dir = if sccache_bin.is_some() {
+        ensure_sccache_dir()
+    } else {
+        None
+    };
+    if let Some(ref dir) = sccache_dir {
+        let s = dir.to_string_lossy().to_string();
+        b.args(["--bind", &s, &s]);
     }
 
     b.args(["--chdir", &repo_str, "--", cmd_binary]);
     b.args(cmd_args);
     apply_safe_env(&mut b, &[], None);
-    // Desactiva sccache dentro de bwrap para evitar fallos cross-namespace (os error 2).
-    b.env("RUSTC_WRAPPER", "");
-    b.env_remove("SCCACHE_DIR");
-    b.env_remove("SCCACHE_CACHE_SIZE");
+    if let (Some(bin), Some(dir)) = (sccache_bin, sccache_dir) {
+        // Ejecuta un servidor sccache aislado por UDS dentro de /tmp del sandbox,
+        // evitando colisiones cross-namespace mientras reutiliza el cache en disco.
+        b.env("RUSTC_WRAPPER", bin);
+        b.env("SCCACHE_DIR", dir);
+        b.env("SCCACHE_SERVER_UDS", "/tmp/nemo-gate-sccache.sock");
+        b.env("SCCACHE_IDLE_TIMEOUT", "10");
+        b.env("CARGO_INCREMENTAL", "0");
+    } else {
+        b.env("RUSTC_WRAPPER", "");
+        b.env_remove("SCCACHE_DIR");
+        b.env_remove("SCCACHE_CACHE_SIZE");
+    }
     b.current_dir(repo_path)
         .process_group(0)
         .stdin(Stdio::null())
@@ -564,10 +606,24 @@ impl AppState {
                             "warnings".to_string(),
                         ],
                     ),
-                    "test" => (
-                        "cargo".to_string(),
-                        vec!["test".to_string(), "--workspace".to_string()],
-                    ),
+                    "test" => {
+                        if resolve_host_cargo_bin("cargo-nextest").is_some() {
+                            (
+                                "cargo".to_string(),
+                                vec![
+                                    "nextest".to_string(),
+                                    "run".to_string(),
+                                    "--workspace".to_string(),
+                                    "--no-fail-fast".to_string(),
+                                ],
+                            )
+                        } else {
+                            (
+                                "cargo".to_string(),
+                                vec!["test".to_string(), "--workspace".to_string()],
+                            )
+                        }
+                    }
                     "build_silicon" => (
                         "cargo".to_string(),
                         vec!["build".to_string(), "--release".to_string()],
