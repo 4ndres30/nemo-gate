@@ -19,8 +19,20 @@ const CMD_TIMEOUT_SECS: u64 = 30;
 const HEAD_BYTES: usize = 4_096;
 const TAIL_BYTES: usize = 12_288;
 const MAX_PATCH_BYTES: usize = 262_144;
-const ALLOWED_USER_UNITS: &[&str] =
-    &["nemo-gate", "ta-silicio", "silicio-brain", "silicio-voice"];
+const ALLOWED_USER_UNITS: &[&str] = &[
+    "nemo-gate",
+    "ta-silicio",
+    "silicio-brain",
+    "silicio-voice",
+    "wa-silicio",
+    "wa-nemo-bot",
+    "wa-silicio-ui",
+    "wa-silicio-sync.timer",
+    "wa-silicio-sync.service",
+    "gcal-silicio",
+    "gdrive-silicio",
+    "mp-silicio",
+];
 
 /// Acciones permitidas en la allowlist cerrada de `host_cmd`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -93,7 +105,23 @@ pub fn host_cmd_tool_schema() -> Value {
                         "git_apply"
                     ]
                 },
-                "unit": { "type": "string", "enum": ["nemo-gate", "ta-silicio", "silicio-brain", "silicio-voice"] },
+                "unit": {
+                    "type": "string",
+                    "enum": [
+                        "nemo-gate",
+                        "ta-silicio",
+                        "silicio-brain",
+                        "silicio-voice",
+                        "wa-silicio",
+                        "wa-nemo-bot",
+                        "wa-silicio-ui",
+                        "wa-silicio-sync.timer",
+                        "wa-silicio-sync.service",
+                        "gcal-silicio",
+                        "gdrive-silicio",
+                        "mp-silicio"
+                    ]
+                },
                 "lines": { "type": "integer", "minimum": 1, "maximum": 100 },
                 "repo": { "type": "string" },
                 "files": { "type": "array", "items": { "type": "string" } },
@@ -529,6 +557,10 @@ mod tests {
             validate_unit(Some("silicio-voice")).ok(),
             Some("silicio-voice")
         );
+        assert_eq!(validate_unit(Some("wa-silicio")).ok(), Some("wa-silicio"));
+        assert_eq!(validate_unit(Some("wa-nemo-bot")).ok(), Some("wa-nemo-bot"));
+        assert_eq!(validate_unit(Some("wa-silicio-ui")).ok(), Some("wa-silicio-ui"));
+        assert_eq!(validate_unit(Some("wa-silicio-sync.timer")).ok(), Some("wa-silicio-sync.timer"));
         assert!(validate_unit(Some("sshd")).is_err());
         assert!(validate_unit(Some("postgresql@18-main")).is_err());
         assert!(validate_unit(None).is_err());

@@ -4,6 +4,7 @@
 //! Especificacion MCP 2024-11-05: initialize, notifications/initialized,
 //! ping, tools/list y tools/call. Nada se imprime en stdout al arrancar.
 
+mod cli_ctl;
 mod fs_tools;
 mod gates;
 mod host_cmd;
@@ -173,6 +174,7 @@ impl AppState {
                 schemas.push(host_status::host_status_tool_schema());
                 schemas.push(host_cmd::host_cmd_tool_schema());
                 schemas.push(meta_graph::meta_graph_tool_schema());
+                schemas.push(cli_ctl::cli_ctl_tool_schema());
                 Some(to_value(serde_json::json!({ "tools": schemas }))?)
             }
             "tools/call" => Some(self.handle_tool_call(params).await?),
@@ -204,6 +206,7 @@ impl AppState {
             "host_status" => Some(self.tool_host_status()?),
             "host_cmd" => Some(self.tool_host_cmd(params).await?),
             "meta_graph" => Some(self.tool_meta_graph(params).await?),
+            "cli_ctl" => Some(self.tool_cli_ctl(params).await?),
             _ => {
                 if is_notification {
                     None
@@ -270,6 +273,7 @@ impl AppState {
             "host_status" => self.tool_host_status(),
             "host_cmd" => self.tool_host_cmd(arguments).await,
             "meta_graph" => self.tool_meta_graph(arguments).await,
+            "cli_ctl" => self.tool_cli_ctl(arguments).await,
             _ => {
                 return Err(GateError::PolicyDenied(format!(
                     "herramienta desconocida: {name}"
@@ -411,6 +415,10 @@ impl AppState {
 
     async fn tool_meta_graph(&self, params: Value) -> Result<Value, GateError> {
         meta_graph::handle_meta_graph(params).await
+    }
+
+    async fn tool_cli_ctl(&self, params: Value) -> Result<Value, GateError> {
+        cli_ctl::handle_cli_ctl(self, params).await
     }
 }
 
