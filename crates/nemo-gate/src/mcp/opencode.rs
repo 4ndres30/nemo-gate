@@ -449,8 +449,15 @@ fn build_agy_command(
     b.env_remove("SCCACHE_CACHE_SIZE");
     if let Some(parent) = repo_path.parent() { b.args(["--tmpfs", parent.to_string_lossy().as_ref()]); }
     b.args(["--bind", &repo_str, &repo_str]);
+    let agy_bin = resolve_host_cargo_bin("agy")
+        .ok_or_else(|| GateError::OcBootMiss("binario agy no encontrado en el host".to_string()))?;
+    let agy_resolved = fs::canonicalize(&agy_bin).unwrap_or(agy_bin);
+    let agy_bin_str = agy_resolved.to_string_lossy().to_string();
+    if env::var("HOME").ok().is_some_and(|h| agy_bin_str.starts_with(&h)) {
+        b.args(["--ro-bind", &agy_bin_str, &agy_bin_str]);
+    }
     let timeout_flag = format!("{timeout_secs}s");
-    b.args(["--chdir", &repo_str, "--", "agy", "-p", prompt, "--output-format", "json", "--dangerously-skip-permissions", "--print-timeout", &timeout_flag]);
+    b.args(["--chdir", &repo_str, "--", &agy_bin_str, "-p", prompt, "--output-format", "json", "--dangerously-skip-permissions", "--print-timeout", &timeout_flag]);
     if let Some(m) = model { b.args(["--model", m]); }
     if let Some(e) = effort { b.args(["--effort", e]); }
     b.current_dir(repo_path).process_group(0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
