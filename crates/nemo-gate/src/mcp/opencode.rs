@@ -5,7 +5,7 @@
 use super::{from_value, normalize_slug, to_value, AppState, RunningJobHandle};
 use crate::mcp_tools::{
     CtxCheckpointParams, CtxCheckpointResult, CtxResumeParams, CtxResumeResult,
-    DispatchOpencodeParams, DispatchOpencodeResult, OpencodeJobCancelParams,
+    DispatchAgyParams, DispatchOpencodeParams, DispatchOpencodeResult, OpencodeJobCancelParams,
     OpencodeJobCancelResult, OpencodeJobStatusParams, OpencodeJobStatusResult, RunLocalGateParams,
     RunLocalGateResult,
 };
@@ -338,6 +338,122 @@ fn build_opencode_command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    Ok(b)
+}
+
+/// Motor de agente a despachar dentro de `bwrap`.
+enum AgentBackend {
+    Opencode,
+    Agy { model: Option<String>, effort: Option<String> },
+}
+
+fn validate_agy_effort(effort: &str) -> Result<String, GateError> {
+    match effort {
+        "low" | "medium" | "high" | "xhigh" | "max" => Ok(effort.to_string()),
+        other => Err(GateError::InvalidParams(format!(
+            "effort invalido para agy: {other} (use low, medium, high, xhigh o max)"
+        ))),
+    }
+}
+
+fn validate_agy_model(model: &str) -> Result<String, GateError> {
+    if model.is_empty() || model.len() > 64 || model.starts_with('-') {
+        return Err(GateError::InvalidParams(format!("model invalido para agy: {model}")));
+    }
+    if !model.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '/')) {
+        return Err(GateError::InvalidParams(format!("caracteres no permitidos en model de agy: {model}")));
+    }
+    Ok(model.to_string())
+}
+
+fn copy_dir_shallow(src: &Path, dst: &Path, depth: u8) {
+    let Ok(entries) = std::fs::read_dir(src) else { return; };
+    let _ = std::fs::create_dir_all(dst);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue; };
+        let name = entry.file_name();
+        if meta.file_type().is_file() && meta.len() <= 8 * 1024 * 1024 {
+            let _ = std::fs::copy(&path, dst.join(name));
+        } else if meta.file_type().is_dir() && depth > 0 {
+            copy_dir_shallow(&path, &dst.join(name), depth - 1);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_agy_command(
+    repo_path: &Path,
+    ephemeral_home: &Path,
+    prompt: &str,
+    extra_allowed: &[String],
+    timeout_secs: u64,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<Command, GateError> {
+    if !bwrap_available() {
+        return Err(GateError::PolicyDenied("bwrap no disponible en /usr/bin/bwrap (sandbox fail-closed)".to_string()));
+    }
+    let repo_str = repo_path.to_string_lossy().to_string();
+    let eph_str = ephemeral_home.to_string_lossy().to_string();
+    let mut b = Command::new("/usr/bin/bwrap");
+    b.args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--size", "1073741824", "--tmpfs", "/tmp", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent", "--new-session"]);
+    if let Ok(real_home) = env::var("HOME") {
+        let real_home_path = PathBuf::from(&real_home);
+        b.args(["--bind", &eph_str, &real_home]);
+        for rel in [".cargo/registry", ".cargo/bin", ".rustup", ".local/bin", ".gemini/bin", ".gemini/config/plugins", ".cache/ms-playwright", ".local/share/pnpm"] {
+            let src = real_home_path.join(rel);
+            if src.is_dir() { let s = src.to_string_lossy().to_string(); b.args(["--ro-bind", &s, &s]); }
+        }
+        let cargo_cfg = real_home_path.join(".cargo/config.toml");
+        if cargo_cfg.is_file() { let s = cargo_cfg.to_string_lossy().to_string(); b.args(["--ro-bind", &s, &s]); }
+        let sccache_dir = env::var("SCCACHE_DIR").map(PathBuf::from).unwrap_or_else(|_| real_home_path.join(".cache/sccache"));
+        if sccache_dir.is_dir() { let s = sccache_dir.to_string_lossy().to_string(); b.args(["--bind", &s, &s]); }
+        if let Ok(target_dir) = env::var("CARGO_TARGET_DIR") {
+            let target_path = PathBuf::from(&target_dir);
+            if target_path.is_dir() && !target_path.starts_with(repo_path) { let s = target_path.to_string_lossy().to_string(); b.args(["--bind", &s, &s]); }
+        }
+        let eph_cfg_agy = ephemeral_home.join(".config/antigravity");
+        let _ = std::fs::create_dir_all(&eph_cfg_agy);
+        let cred_scope = real_home_path.join(".config/antigravity/credential-user-scope");
+        if cred_scope.is_file() { let _ = std::fs::copy(&cred_scope, eph_cfg_agy.join("credential-user-scope")); }
+        let eph_gem_cfg = ephemeral_home.join(".gemini/config");
+        let _ = std::fs::create_dir_all(&eph_gem_cfg);
+        for fname in [".migrated", "config.json", "mcp_config.json"] {
+            let src = real_home_path.join(".gemini/config").join(fname);
+            if src.is_file() { let _ = std::fs::copy(&src, eph_gem_cfg.join(fname)); }
+        }
+        let eph_agy_cli = ephemeral_home.join(".gemini/antigravity-cli");
+        let _ = std::fs::create_dir_all(&eph_agy_cli);
+        for fname in ["settings.json", "installation_id", "jetski_state.pbtxt", "jetbox_summaries_proto.pb", "conversation_summaries.db"] {
+            let src = real_home_path.join(".gemini/antigravity-cli").join(fname);
+            if src.is_file() { let _ = std::fs::copy(&src, eph_agy_cli.join(fname)); }
+        }
+        let real_agy_dir = real_home_path.join(".gemini/antigravity");
+        if real_agy_dir.is_dir() { copy_dir_shallow(&real_agy_dir, &ephemeral_home.join(".gemini/antigravity"), 2); }
+        apply_safe_env(&mut b, extra_allowed, Some(&real_home));
+    } else {
+        apply_safe_env(&mut b, extra_allowed, Some(&eph_str));
+    }
+    if let Ok(xdg_runtime) = env::var("XDG_RUNTIME_DIR") {
+        let bus_path = PathBuf::from(&xdg_runtime).join("bus");
+        if bus_path.exists() {
+            let bus_str = bus_path.to_string_lossy().to_string();
+            b.args(["--ro-bind", &bus_str, &bus_str]);
+            b.env("XDG_RUNTIME_DIR", &xdg_runtime);
+            if let Ok(dbus_addr) = env::var("DBUS_SESSION_BUS_ADDRESS") { b.env("DBUS_SESSION_BUS_ADDRESS", dbus_addr); }
+        }
+    }
+    b.env("RUSTC_WRAPPER", "");
+    b.env_remove("SCCACHE_DIR");
+    b.env_remove("SCCACHE_CACHE_SIZE");
+    if let Some(parent) = repo_path.parent() { b.args(["--tmpfs", parent.to_string_lossy().as_ref()]); }
+    b.args(["--bind", &repo_str, &repo_str]);
+    let timeout_flag = format!("{timeout_secs}s");
+    b.args(["--chdir", &repo_str, "--", "agy", "-p", prompt, "--output-format", "json", "--dangerously-skip-permissions", "--print-timeout", &timeout_flag]);
+    if let Some(m) = model { b.args(["--model", m]); }
+    if let Some(e) = effort { b.args(["--effort", e]); }
+    b.current_dir(repo_path).process_group(0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     Ok(b)
 }
 
@@ -772,6 +888,37 @@ impl AppState {
         let p: DispatchOpencodeParams = from_value(params).map_err(|error| {
             GateError::InvalidParams(format!("parametros dispatch_opencode invalidos: {error}"))
         })?;
+        self.dispatch_agent_inner(p, AgentBackend::Opencode).await
+    }
+
+    pub(super) async fn tool_dispatch_agy(&self, params: Value) -> Result<Value, GateError> {
+        let p: DispatchAgyParams = from_value(params).map_err(|error| {
+            GateError::InvalidParams(format!("parametros dispatch_agy invalidos: {error}"))
+        })?;
+        let model = match p.model.as_deref() {
+            Some(m) => Some(validate_agy_model(m)?),
+            None => None,
+        };
+        let effort = match p.effort.as_deref() {
+            Some(e) => Some(validate_agy_effort(e)?),
+            None => None,
+        };
+        let base = DispatchOpencodeParams {
+            repo: p.repo,
+            task_prompt: p.task_prompt,
+            allowed_files: p.allowed_files,
+            timeout_secs: p.timeout_secs,
+            async_mode: p.async_mode,
+            auto_rollback: p.auto_rollback,
+        };
+        self.dispatch_agent_inner(base, AgentBackend::Agy { model, effort }).await
+    }
+
+    async fn dispatch_agent_inner(
+        &self,
+        p: DispatchOpencodeParams,
+        backend: AgentBackend,
+    ) -> Result<Value, GateError> {
         let slug_str = normalize_slug(&p.repo);
         let slug = RepoSlug::new(&slug_str).map_err(|error| {
             GateError::PolicyDenied(format!("repo invalido: {error}"))
@@ -828,9 +975,14 @@ impl AppState {
         }
         full_prompt.push_str(&p.task_prompt);
 
+        let (job_prefix, backend_name) = match &backend {
+            AgentBackend::Opencode => ("oc", "opencode"),
+            AgentBackend::Agy { .. } => ("agy", "agy"),
+        };
         let slug_key = slug.as_str().to_string();
         let job_id = format!(
-            "oc-{}-{}",
+            "{}-{}-{}",
+            job_prefix,
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis())
@@ -890,9 +1042,22 @@ impl AppState {
         let base_head = git_cli::git_rev_parse_head(Path::new(repo_root)).unwrap_or_default();
         let pre_snapshot = Self::snapshot_dirty_hashes(repo_root)?;
 
-        let mut cmd = build_opencode_command(Path::new(repo_root), &ephemeral_home, &full_prompt, &extra_allowed)?;
+        let mut cmd = match &backend {
+            AgentBackend::Opencode => {
+                build_opencode_command(Path::new(repo_root), &ephemeral_home, &full_prompt, &extra_allowed)?
+            }
+            AgentBackend::Agy { model, effort } => build_agy_command(
+                Path::new(repo_root),
+                &ephemeral_home,
+                &full_prompt,
+                &extra_allowed,
+                timeout_secs,
+                model.as_deref(),
+                effort.as_deref(),
+            )?,
+        };
         let child = cmd.kill_on_drop(true).spawn().map_err(|error| {
-            GateError::OcBootMiss(format!("no se pudo iniciar opencode en bwrap: {error}"))
+            GateError::OcBootMiss(format!("no se pudo iniciar {backend_name} en bwrap: {error}"))
         })?;
         let pgid = child.id().and_then(|pid| i32::try_from(pid).ok()).unwrap_or(0);
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
@@ -1001,7 +1166,7 @@ impl AppState {
                 let error = if let Some(v) = audit.violation {
                     Some(v.to_string())
                 } else if !ok && !was_cancelled {
-                    Some("opencode run finalizo sin exito".to_string())
+                    Some(format!("{backend_name} run finalizo sin exito"))
                 } else {
                     None
                 };

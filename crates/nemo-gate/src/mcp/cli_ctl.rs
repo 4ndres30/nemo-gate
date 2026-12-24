@@ -64,6 +64,7 @@ const INVENTORY_BINS: &[&str] = &[
     "rg",
     "jq",
     "opencode",
+    "agy",
     "tailscale",
     "playwright",
 ];

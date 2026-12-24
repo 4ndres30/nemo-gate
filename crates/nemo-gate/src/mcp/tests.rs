@@ -81,6 +81,65 @@ async fn dispatch_opencode_rechaza_archivos_prohibidos() -> Result<(), GateError
 }
 
 #[tokio::test]
+async fn dispatch_agy_rechaza_archivos_prohibidos() -> Result<(), GateError> {
+    let _ = std::env::set_current_dir("/home/javier-h/Proyectos/nemo-gate");
+    let state = AppState::new(None)?;
+    let params = json!({
+        "repo": "nemo-gate",
+        "task_prompt": "hola",
+        "allowed_files": [".env", "../"],
+        "timeout_secs": 60,
+    });
+    let result = state.tool_dispatch_agy(params).await;
+    assert!(
+        result.is_err(),
+        "allowed_files prohibido en dispatch_agy debe devolver Err: {result:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn dispatch_agy_rechaza_effort_invalido() -> Result<(), GateError> {
+    let _ = std::env::set_current_dir("/home/javier-h/Proyectos/nemo-gate");
+    let state = AppState::new(None)?;
+    let params = json!({
+        "repo": "nemo-gate",
+        "task_prompt": "hola",
+        "effort": "turbo",
+    });
+    let result = state.tool_dispatch_agy(params).await;
+    assert!(
+        result.is_err(),
+        "effort invalido debe devolver Err: {result:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn dispatch_agy_rechaza_model_flag_injection() -> Result<(), GateError> {
+    let _ = std::env::set_current_dir("/home/javier-h/Proyectos/nemo-gate");
+    let state = AppState::new(None)?;
+    let params = json!({
+        "repo": "nemo-gate",
+        "task_prompt": "hola",
+        "model": "--evil-flag",
+    });
+    let result = state.tool_dispatch_agy(params).await;
+    assert!(
+        result.is_err(),
+        "model con prefijo '-' debe devolver Err: {result:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn all_tool_schemas_incluye_dispatch_agy() -> Result<(), GateError> {
+    let schemas = crate::mcp_tools::all_tool_schemas()?;
+    assert!(schemas.iter().any(|s| s.name == "dispatch_agy"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn opencode_job_status_rechaza_id_inexistente() -> Result<(), GateError> {
     let _ = std::env::set_current_dir("/home/javier-h/Proyectos/nemo-gate");
     let state = AppState::new(None)?;

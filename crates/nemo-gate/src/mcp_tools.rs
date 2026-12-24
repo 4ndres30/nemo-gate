@@ -266,6 +266,26 @@ pub struct DispatchOpencodeParams {
     pub auto_rollback: bool,
 }
 
+/// 15b. dispatch_agy: ejecuta una tarea de Antigravity CLI (`agy`) en un repositorio local.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct DispatchAgyParams {
+    pub repo: String,
+    pub task_prompt: String,
+    #[serde(default)]
+    pub allowed_files: Vec<String>,
+    #[serde(default)]
+    pub timeout_secs: u64,
+    #[serde(default)]
+    pub async_mode: bool,
+    /// Si es true y el gate falla (o toca un forbidden_path), se revierte el working tree.
+    #[serde(default)]
+    pub auto_rollback: bool,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+}
+
 #[derive(Debug, Clone, serde::Serialize, JsonSchema)]
 pub struct DispatchOpencodeResult {
     pub repo: String,
@@ -496,6 +516,11 @@ pub fn all_tool_schemas() -> Result<Vec<ToolSchema>, GateError> {
             name: "dispatch_opencode",
             description: "Ejecuta una tarea de OpenCode en un repositorio local con alcance auditado",
             input_schema: schema_to_value::<DispatchOpencodeParams>()?,
+        },
+        ToolSchema {
+            name: "dispatch_agy",
+            description: "Ejecuta una tarea de Antigravity CLI (agy) en un repositorio local con alcance auditado en bwrap",
+            input_schema: schema_to_value::<DispatchAgyParams>()?,
         },
         ToolSchema {
             name: "opencode_job_status",
