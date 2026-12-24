@@ -10,6 +10,7 @@ mod gates;
 mod host_cmd;
 mod host_status;
 mod meta_graph;
+mod wa_dispatch;
 mod opencode;
 mod schema;
 #[cfg(test)]
@@ -174,6 +175,7 @@ impl AppState {
                 schemas.push(host_status::host_status_tool_schema());
                 schemas.push(host_cmd::host_cmd_tool_schema());
                 schemas.push(meta_graph::meta_graph_tool_schema());
+                schemas.push(wa_dispatch::wa_dispatch_tool_schema());
                 schemas.push(cli_ctl::cli_ctl_tool_schema());
                 Some(to_value(serde_json::json!({ "tools": schemas }))?)
             }
@@ -207,6 +209,7 @@ impl AppState {
             "host_status" => Some(self.tool_host_status()?),
             "host_cmd" => Some(self.tool_host_cmd(params).await?),
             "meta_graph" => Some(self.tool_meta_graph(params).await?),
+            "wa_dispatch" => Some(self.tool_wa_dispatch(params).await?),
             "cli_ctl" => Some(self.tool_cli_ctl(params).await?),
             _ => {
                 if is_notification {
@@ -275,6 +278,7 @@ impl AppState {
             "host_status" => self.tool_host_status(),
             "host_cmd" => self.tool_host_cmd(arguments).await,
             "meta_graph" => self.tool_meta_graph(arguments).await,
+            "wa_dispatch" => self.tool_wa_dispatch(arguments).await,
             "cli_ctl" => self.tool_cli_ctl(arguments).await,
             _ => {
                 return Err(GateError::PolicyDenied(format!(
@@ -417,6 +421,10 @@ impl AppState {
 
     async fn tool_meta_graph(&self, params: Value) -> Result<Value, GateError> {
         meta_graph::handle_meta_graph(params).await
+    }
+
+    async fn tool_wa_dispatch(&self, params: Value) -> Result<Value, GateError> {
+        wa_dispatch::handle_wa_dispatch(params).await
     }
 
     async fn tool_cli_ctl(&self, params: Value) -> Result<Value, GateError> {
