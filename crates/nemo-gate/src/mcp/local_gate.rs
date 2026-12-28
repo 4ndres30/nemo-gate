@@ -1,7 +1,7 @@
-#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![deny(warnings, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! Puertas locales (`run_local_gate`) en sandbox `bwrap` y persistencia CAS FNV-1a
-//! de `.nemo/STATE.sil` (`ctx_resume` / `ctx_checkpoint`).
+//! Puertas locales (`run_local_gate`) en sandbox `bwrap` (Rust + Node/TS `pnpm_*` + `.nemo/gates.yaml`)
+//! y persistencia CAS FNV-1a de `.nemo/STATE.sil` (`ctx_resume` / `ctx_checkpoint`).
 
 use super::proc_util::heavy_proc_semaphore;
 use super::sandbox::{build_gate_command, resolve_host_cargo_bin, run_child_bounded};
@@ -20,8 +20,8 @@ use tokio::sync::oneshot;
 /// Tamano maximo de stdout/stderr retenido por puerta local (16 KiB).
 const LOCAL_GATE_MAX_TAIL_BYTES: usize = 16 * 1024;
 
-/// Valida un argv de `.nemo/gates.yaml` contra una allowlist estricta de binarios.
-/// Rechaza shells, `-c`, traversal `..` y cualquier binario fuera de la lista.
+/// Valida un argv de `.nemo/gates.yaml` contra una allowlist estricta de binarios
+/// Rust y Node/TS. Rechaza shells, `-c`, `-e`/`--eval`, traversal `..` y binarios fuera de lista.
 pub(super) fn validate_argv(argv: &[String]) -> Result<(), GateError> {
     if argv.is_empty() {
         return Err(GateError::PolicyDenied(
@@ -36,19 +36,88 @@ pub(super) fn validate_argv(argv: &[String]) -> Result<(), GateError> {
     }
     let allowed = matches!(
         bin,
-        "cargo" | "rustc" | "rustfmt" | "cargo-nextest" | "./scripts/gate.sh"
+        "cargo"
+            | "rustc"
+            | "rustfmt"
+            | "cargo-nextest"
+            | "./scripts/gate.sh"
+            | "pnpm"
+            | "node"
+            | "npx"
+            | "tsc"
+            | "vitest"
+            | "eslint"
+            | "prettier"
     );
     if !allowed {
         return Err(GateError::PolicyDenied(format!(
-            "binario no permitido en gates.yaml: {bin} (allowlist: cargo, rustc, rustfmt, cargo-nextest, ./scripts/gate.sh)"
+            "binario no permitido en gates.yaml: {bin}"
         )));
     }
-    if argv.iter().any(|a| a.as_str() == "-c") {
-        return Err(GateError::PolicyDenied(
-            "argumento -c prohibido".to_string(),
-        ));
+    for arg in &argv[1..] {
+        let a = arg.as_str();
+        if a == "-c" || a == "-e" || a == "--eval" || a == "-p" && bin == "node" {
+            return Err(GateError::PolicyDenied(format!(
+                "argumento prohibido en gate: {a}"
+            )));
+        }
     }
     Ok(())
+}
+
+/// Resuelve un preset integrado (Rust o Node/TS `pnpm_*`).
+pub(super) fn resolve_builtin_gate(gate: &str) -> Result<(String, Vec<String>), GateError> {
+    match gate {
+        "check" => Ok((
+            "cargo".to_string(),
+            vec![
+                "check".to_string(),
+                "--workspace".to_string(),
+                "--all-targets".to_string(),
+            ],
+        )),
+        "clippy" => Ok((
+            "cargo".to_string(),
+            vec![
+                "clippy".to_string(),
+                "--workspace".to_string(),
+                "--all-targets".to_string(),
+                "--".to_string(),
+                "-D".to_string(),
+                "warnings".to_string(),
+            ],
+        )),
+        "test" => {
+            if resolve_host_cargo_bin("cargo-nextest").is_some() {
+                Ok((
+                    "cargo".to_string(),
+                    vec![
+                        "nextest".to_string(),
+                        "run".to_string(),
+                        "--workspace".to_string(),
+                        "--no-fail-fast".to_string(),
+                    ],
+                ))
+            } else {
+                Ok((
+                    "cargo".to_string(),
+                    vec!["test".to_string(), "--workspace".to_string()],
+                ))
+            }
+        }
+        "build_silicon" => Ok((
+            "cargo".to_string(),
+            vec!["build".to_string(), "--release".to_string()],
+        )),
+        "pnpm_lint" => Ok(("pnpm".to_string(), vec!["run".into(), "lint".into()])),
+        "pnpm_typecheck" => Ok(("pnpm".to_string(), vec!["run".into(), "typecheck".into()])),
+        "pnpm_build" => Ok(("pnpm".to_string(), vec!["run".into(), "build".into()])),
+        "pnpm_test" => Ok(("pnpm".to_string(), vec!["test".into()])),
+        "pnpm_check" => Ok(("pnpm".to_string(), vec!["run".into(), "check".into()])),
+        other => Err(GateError::PolicyDenied(format!(
+            "gate no permitida: {other} (use check, clippy, test, build_silicon, pnpm_lint, pnpm_typecheck, pnpm_build, pnpm_test, pnpm_check o .nemo/gates.yaml)"
+        ))),
+    }
 }
 
 /// Genera un resumen de 3 lineas de `.nemo/STATE.sil` para inyeccion en `dispatch_opencode`.
@@ -88,11 +157,9 @@ impl AppState {
             .map_err(|error| GateError::PolicyDenied(format!("repo invalido: {error}")))?;
         let policy = self.load_policy()?;
         policy.validate_repo(&slug)?;
-        let repo_root = policy
-            .local_path(&slug)
-            .ok_or_else(|| {
-                GateError::PolicyDenied(format!("repo sin local_path: {}", slug.as_str()))
-            })?;
+        let repo_root = policy.local_path(&slug).ok_or_else(|| {
+            GateError::PolicyDenied(format!("repo sin local_path: {}", slug.as_str()))
+        })?;
 
         let gate_commands = super::gates::load_gate_commands(Path::new(repo_root))?;
         let (cmd_binary, cmd_args): (String, Vec<String>) =
@@ -100,54 +167,7 @@ impl AppState {
                 validate_argv(argv)?;
                 (argv[0].clone(), argv[1..].to_vec())
             } else {
-                match p.gate.as_str() {
-                    "check" => (
-                        "cargo".to_string(),
-                        vec![
-                            "check".to_string(),
-                            "--workspace".to_string(),
-                            "--all-targets".to_string(),
-                        ],
-                    ),
-                    "clippy" => (
-                        "cargo".to_string(),
-                        vec![
-                            "clippy".to_string(),
-                            "--workspace".to_string(),
-                            "--all-targets".to_string(),
-                            "--".to_string(),
-                            "-D".to_string(),
-                            "warnings".to_string(),
-                        ],
-                    ),
-                    "test" => {
-                        if resolve_host_cargo_bin("cargo-nextest").is_some() {
-                            (
-                                "cargo".to_string(),
-                                vec![
-                                    "nextest".to_string(),
-                                    "run".to_string(),
-                                    "--workspace".to_string(),
-                                    "--no-fail-fast".to_string(),
-                                ],
-                            )
-                        } else {
-                            (
-                                "cargo".to_string(),
-                                vec!["test".to_string(), "--workspace".to_string()],
-                            )
-                        }
-                    }
-                    "build_silicon" => (
-                        "cargo".to_string(),
-                        vec!["build".to_string(), "--release".to_string()],
-                    ),
-                    other => {
-                        return Err(GateError::PolicyDenied(format!(
-                            "gate no permitida: {other} (use check, clippy, test o build_silicon, o definala en .nemo/gates.yaml)"
-                        )))
-                    }
-                }
+                resolve_builtin_gate(p.gate.as_str())?
             };
 
         const TIMEOUT_SECS: u64 = 180;
@@ -194,11 +214,9 @@ impl AppState {
             .map_err(|error| GateError::PolicyDenied(format!("repo invalido: {error}")))?;
         let policy = self.load_policy()?;
         policy.validate_repo(&slug)?;
-        let repo_root = policy
-            .local_path(&slug)
-            .ok_or_else(|| {
-                GateError::PolicyDenied(format!("repo sin local_path: {}", slug.as_str()))
-            })?;
+        let repo_root = policy.local_path(&slug).ok_or_else(|| {
+            GateError::PolicyDenied(format!("repo sin local_path: {}", slug.as_str()))
+        })?;
 
         let state_path = Path::new(repo_root).join(".nemo/STATE.sil");
         if !state_path.is_file() {
@@ -236,11 +254,9 @@ impl AppState {
         let policy = self.load_policy()?;
         policy.validate_repo(&slug)?;
         policy.check_writable(&slug)?;
-        let repo_root = policy
-            .local_path(&slug)
-            .ok_or_else(|| {
-                GateError::PolicyDenied(format!("repo sin local_path: {}", slug.as_str()))
-            })?;
+        let repo_root = policy.local_path(&slug).ok_or_else(|| {
+            GateError::PolicyDenied(format!("repo sin local_path: {}", slug.as_str()))
+        })?;
 
         let repo_lock = self.repo_lock(slug.as_str());
         let _repo_guard = repo_lock.lock().await;
@@ -298,5 +314,46 @@ impl AppState {
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
         hash
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_argv_allows_rust_and_node_blocks_shells_and_eval() {
+        assert!(validate_argv(&["pnpm".into(), "run".into(), "build".into()]).is_ok());
+        assert!(validate_argv(&["vitest".into(), "run".into()]).is_ok());
+        assert!(validate_argv(&["tsc".into(), "--noEmit".into()]).is_ok());
+        assert!(validate_argv(&["sh".into(), "-c".into(), "id".into()]).is_err());
+        assert!(validate_argv(&["python3".into(), "a.py".into()]).is_err());
+        assert!(validate_argv(&["node".into(), "-e".into(), "1+1".into()]).is_err());
+        assert!(validate_argv(&["node".into(), "--eval".into(), "1+1".into()]).is_err());
+    }
+
+    #[test]
+    fn resolve_builtin_gate_supports_pnpm_presets() {
+        assert_eq!(
+            resolve_builtin_gate("pnpm_build").ok(),
+            Some(("pnpm".to_string(), vec!["run".into(), "build".into()]))
+        );
+        assert_eq!(
+            resolve_builtin_gate("pnpm_typecheck").ok(),
+            Some(("pnpm".to_string(), vec!["run".into(), "typecheck".into()]))
+        );
+        assert_eq!(
+            resolve_builtin_gate("pnpm_lint").ok(),
+            Some(("pnpm".to_string(), vec!["run".into(), "lint".into()]))
+        );
+        assert_eq!(
+            resolve_builtin_gate("pnpm_test").ok(),
+            Some(("pnpm".to_string(), vec!["test".into()]))
+        );
+        assert_eq!(
+            resolve_builtin_gate("pnpm_check").ok(),
+            Some(("pnpm".to_string(), vec!["run".into(), "check".into()]))
+        );
+        assert!(resolve_builtin_gate("rm_rf").is_err());
     }
 }

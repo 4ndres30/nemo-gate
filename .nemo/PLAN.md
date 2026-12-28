@@ -23,8 +23,8 @@ Regla global: `#![deny(warnings, clippy::unwrap_used, clippy::expect_used, clipp
   - Hardware-tuning LENOVO 80SX: auto-detección DRM iGPU/dGPU en `host_status.rs`, `worker_threads=2` en `main.rs`, `jobs=2` en `.cargo/config.toml`, actualizar `nemo-compute/src/guardrails.rs`.
 - [x] **L2 — `policy_manage`, `file_edit` y Transporte Atómico**
   - Implementar `policy_manage` transaccional, `file_edit` (`patch|delete|move`), extender `file_read`/`file_write` (`hash_fnv1a64`, `content_base64`, `expected_hash`), anti-symlink `O_NOFOLLOW`, `DefaultBodyLimit(8 MiB)` y `with_graceful_shutdown` en `http.rs`.
-- [ ] **L3 — Git Completo y Gates Multi-Stack**
-  - Añadir 9 acciones Git seguras en `host_cmd.rs` y presets Node/TS (`pnpm_*`) + `.nemo/gates.yaml` en `local_gate.rs`.
+- [x] **L3 — Git Completo y Gates Multi-Stack**
+  - Añadir 9 acciones Git seguras en `host_cmd.rs` (`host_cmd_git.rs`) y presets Node/TS (`pnpm_*`) + `.nemo/gates.yaml` en `local_gate.rs` y `sandbox.rs`.
 - [ ] **L4 — Control de Host (`host_run`, `host_inspect`, `systemd`, Self-Upgrade)**
   - Implementar `host_run`, `host_inspect`, ciclo de vida `systemd --user` (14 unidades + `ta-finance-worker.service` RO), `install_release_bin` anti-`ETXTBSY` y auto-reinicio vía `systemd-run --user --on-active=1s`.
 - [ ] **L5 — `env_manage` Ciego, `mp_dispatch`, `ta_dispatch` y `cli_ctl` Extendido**

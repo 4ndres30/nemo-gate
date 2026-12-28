@@ -64,6 +64,7 @@ where
         "CARGO_BUILD_JOBS",
         "CARGO_INCREMENTAL",
         "SCCACHE_CACHE_SIZE",
+        "PNPM_HOME",
         "XDG_CACHE_HOME",
         "NVIDIA_API_KEY",
     ];
@@ -456,6 +457,18 @@ pub(super) fn build_gate_command(
         if rustup_dir.is_dir() {
             let s = rustup_dir.to_string_lossy().to_string();
             b.args(["--ro-bind", &s, &s]);
+        }
+        for rel in [
+            ".local/share/pnpm",
+            ".local/bin",
+            ".nvm",
+            ".cache/ms-playwright",
+        ] {
+            let src = home_path.join(rel);
+            if src.is_dir() {
+                let s = src.to_string_lossy().to_string();
+                b.args(["--ro-bind", &s, &s]);
+            }
         }
     }
     let sccache_bin = resolve_host_cargo_bin("sccache");

@@ -1,12 +1,12 @@
 @state
 format = sil/1
 repo = 4ndres30/nemo-gate
-phase = L2_DONE
-next_phase = L3_GIT_AND_GATES
+phase = L3_DONE
+next_phase = L4_HOST_CONTROL
 host = LENOVO_80SX
 tools_mcp = 34/38
-tests = 145/145
+tests = 148/148
 clippy = 0_warnings
 gitleaks = 0_leaks
-last_lote = L2 (policy_manage, file_edit, file_read/write CAS+base64+O_NOFOLLOW, http 8MiB+graceful_shutdown)
-next_lote = L3 (9 git actions en host_cmd.rs + pnpm_* presets y .nemo/gates.yaml en local_gate.rs)
+last_lote = L3 (9 acciones Git seguras en host_cmd_git.rs + presets pnpm_* y bwrap Node/TS en local_gate.rs/sandbox.rs)
+next_lote = L4 (host_run, host_inspect, 14 unidades systemd + ta-finance-worker RO, install_release_bin anti-ETXTBSY y systemd-run self-restart)

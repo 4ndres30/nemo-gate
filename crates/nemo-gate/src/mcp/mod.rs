@@ -9,6 +9,7 @@ pub(crate) mod file_edit;
 mod fs_tools;
 mod gates;
 mod host_cmd;
+mod host_cmd_git;
 mod host_status;
 mod local_gate;
 mod meta_graph;
