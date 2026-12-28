@@ -6,3 +6,4 @@
 *.log
 .nemo/nemo-idx.bin
 *.tmp
+.wrangler/

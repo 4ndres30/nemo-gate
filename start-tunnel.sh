@@ -10,7 +10,7 @@ fi
 export NEMO_GATE_TOKEN="$(cat "$TOKEN_FILE")"
 
 cd "$HOME/Proyectos/nemo-gate"
-./target/release/nemo-gate --http 127.0.0.1:8787 &
+./target/release/nemo-gate --http 127.0.0.1:8788 &
 NEMO_PID=$!
 
 cleanup() {
@@ -26,4 +26,4 @@ echo "Token Bearer guardado en: $TOKEN_FILE"
 echo "Endpoint MCP: <URL_DE_ABAJO>/mcp"
 echo "Presiona Ctrl+C para apagar todo al instante."
 echo "=================================================="
-/usr/local/bin/cloudflared tunnel --url http://127.0.0.1:8787
+/usr/local/bin/cloudflared tunnel --url http://127.0.0.1:8788
