@@ -1,25 +1,12 @@
-@meta
+@state
 format = sil/1
 repo = 4ndres30/nemo-gate
-updated = 2026-12-28
-
-@phase
-current = L1_CLOSED
-plan = .nemo/PLAN_CONTROL_TOTAL.sil
-next = L2_POLICY_MANAGE_AND_FILE_EDIT
-
-@status
-l0 = DONE (commits 2fb9ca6, 68376b0, 2966d5c; 133/133 tests, gitleaks=0)
-l1 = DONE (redact, audit WAL 0600, proc_util RingBuffer+heavy_proc_sem=2, split opencode->sandbox+local_gate+opencode, DRM auto-detect, worker_threads=2, jobs=2; 141/141 tests, clippy=0)
-l2 = PENDING (policy_manage, file_edit, file_read/write hash+base64, O_NOFOLLOW, 8MiB body limit, graceful shutdown)
-l3 = PENDING (git actions host_cmd, pnpm gates)
-l4 = PENDING (host_run, host_inspect, systemd lifecycle, install_release_bin)
-l5 = PENDING (env_manage, mp_dispatch, ta_dispatch, cli_ctl extended)
-l6 = PENDING (CI tools<=38 budget gate, E2E release deploy)
-
-@invariants
-tools_count = 32
-tools_budget = 38
-host = LENOVO_80SX_2C4T_IGPU_ONLY
-tests = 141/141_PASS
-clippy = 0_WARNINGS
+phase = L2_DONE
+next_phase = L3_GIT_AND_GATES
+host = LENOVO_80SX
+tools_mcp = 34/38
+tests = 145/145
+clippy = 0_warnings
+gitleaks = 0_leaks
+last_lote = L2 (policy_manage, file_edit, file_read/write CAS+base64+O_NOFOLLOW, http 8MiB+graceful_shutdown)
+next_lote = L3 (9 git actions en host_cmd.rs + pnpm_* presets y .nemo/gates.yaml en local_gate.rs)

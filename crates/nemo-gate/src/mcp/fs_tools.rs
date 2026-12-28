@@ -1,11 +1,13 @@
 //! Handlers MCP de exploracion de repositorios, lectura de archivos,
 //! busqueda en indice SIMD, sincronizacion local/remota y mapa .nemo/MAP.sil.
 
+use super::file_edit::{read_file_nofollow, reject_symlink_ancestors};
 use super::{from_value, normalize_slug, to_value, AppState, FORBIDDEN_PATHS};
 use crate::mcp_tools::{
     FileReadParams, ReadAiMapParams, ReadAiMapResult, RepoSearchParams, RepoSyncDiffParams,
     RepoSyncDiffResult, RepoTreeParams, ReposListEntry, ReposListParams, ReposListResult,
 };
+use base64::Engine;
 use nemo_core::error::GateError;
 use nemo_core::git_cli::{self, LocalSyncState};
 use nemo_core::policy::Policy;
@@ -81,6 +83,7 @@ impl AppState {
         if let Some(repo_root) = policy.local_path(&slug) {
             let root_path = Path::new(repo_root);
             if root_path.is_dir() {
+                reject_symlink_ancestors(root_path, &p.path)?;
                 let canonical = policy.resolve_safe_path(root_path, &p.path)?;
                 let rel_from_repo = canonical
                     .strip_prefix(root_path)
@@ -88,6 +91,20 @@ impl AppState {
                 let rel_str = rel_from_repo.to_string_lossy().replace('\\', "/");
                 if policy.forbidden.is_match(&rel_str) {
                     return Err(GateError::PolicyDenied(format!("ruta prohibida: {rel_str}")));
+                }
+
+                let raw_bytes = read_file_nofollow(&canonical, 4 * 1024 * 1024)?;
+                let hash_fnv1a64 = format!("{:016x}", Self::fnv1a_64(&raw_bytes));
+                let total_bytes = raw_bytes.len();
+                if p.as_base64 {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&raw_bytes);
+                    return Ok(json!({
+                        "path": rel_str,
+                        "bytes": total_bytes,
+                        "hash_fnv1a64": hash_fnv1a64,
+                        "content_base64": b64,
+                        "source": "local"
+                    }));
                 }
 
                 let start_line = p.start_line.max(1);
@@ -106,8 +123,10 @@ impl AppState {
                     end_line = max_end;
                 }
 
-                let content = fs::read_to_string(&canonical).map_err(|error| {
-                    GateError::PolicyDenied(format!("no se puede leer archivo: {error}"))
+                let content = String::from_utf8(raw_bytes).map_err(|error| {
+                    GateError::PolicyDenied(format!(
+                        "archivo no es UTF-8 valido (usa as_base64=true): {error}"
+                    ))
                 })?;
                 let all_lines: Vec<&str> = content.lines().collect();
                 let total_lines = all_lines.len() as u64;
@@ -123,6 +142,8 @@ impl AppState {
                     "path": rel_str,
                     "total_lines": total_lines,
                     "lines": result_lines,
+                    "bytes": total_bytes,
+                    "hash_fnv1a64": hash_fnv1a64,
                     "source": "local"
                 }));
             }

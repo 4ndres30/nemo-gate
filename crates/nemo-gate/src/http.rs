@@ -9,7 +9,7 @@
 mod oauth;
 
 use axum::{
-    extract::{Path, State},
+    extract::{DefaultBodyLimit, Path, State},
     http::{header, HeaderMap, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -21,12 +21,42 @@ use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 
 use crate::mcp::{AppState, JsonRpcError, JsonRpcResponse, to_value};
+
+const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" {
+    fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+}
+
+#[cfg(unix)]
+extern "C" fn handle_termination_signal(_sig: i32) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        const SIGINT: i32 = 2;
+        const SIGTERM: i32 = 15;
+        // SAFETY: `handle_termination_signal` solo realiza un store atomico lock-free (async-signal-safe).
+        unsafe {
+            let _ = signal(SIGINT, handle_termination_signal);
+            let _ = signal(SIGTERM, handle_termination_signal);
+        }
+    }
+    while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    eprintln!("nemo-gate HTTP recibio senal de apagado; drenando conexiones...");
+}
 
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -147,6 +177,7 @@ pub async fn run(config: HttpConfig) -> Result<(), GateError> {
         .route("/oauth/register", post(oauth_register_handler))
         .route("/oauth/authorize", get(oauth_authorize_get).post(oauth_authorize_post))
         .route("/oauth/token", post(oauth_token_handler))
+        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .with_state(http_state);
 
     let listener = TcpListener::bind(addr).await.map_err(|error| {
@@ -158,9 +189,12 @@ pub async fn run(config: HttpConfig) -> Result<(), GateError> {
     })?;
     eprintln!("nemo-gate HTTP escuchando en {bind_addr}");
 
-    axum::serve(listener, app).await.map_err(|error| {
-        GateError::GithubApi(format!("servidor HTTP fallo: {error}"))
-    })
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .map_err(|error| {
+            GateError::GithubApi(format!("servidor HTTP fallo: {error}"))
+        })
 }
 
 /// Resuelve la URL base (`scheme://host`) a partir de `NEMO_PUBLIC_URL` o las

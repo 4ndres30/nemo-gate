@@ -291,7 +291,7 @@ impl AppState {
     }
 
     /// Hash FNV-1a de 64 bits sobre `bytes`.
-    pub(super) fn fnv1a_64(bytes: &[u8]) -> u64 {
+    pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
         let mut hash: u64 = 0xcbf2_9ce4_8422_2323;
         for &byte in bytes {
             hash ^= byte as u64;

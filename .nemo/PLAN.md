@@ -21,7 +21,7 @@ Regla global: `#![deny(warnings, clippy::unwrap_used, clippy::expect_used, clipp
   - Crear `nemo_core::redact`, `nemo_core::audit` (`audit.jsonl` WAL rotado 10 MiB, `0600`), `mcp/proc_util.rs` (`RingBuffer` 128K/64K + proyección 16K + `heavy_proc_sem=2`).
   - Dividir `opencode.rs` en `mcp/sandbox.rs`, `mcp/local_gate.rs` y `mcp/opencode.rs` (`<= 500 LOC`).
   - Hardware-tuning LENOVO 80SX: auto-detección DRM iGPU/dGPU en `host_status.rs`, `worker_threads=2` en `main.rs`, `jobs=2` en `.cargo/config.toml`, actualizar `nemo-compute/src/guardrails.rs`.
-- [ ] **L2 — `policy_manage`, `file_edit` y Transporte Atómico**
+- [x] **L2 — `policy_manage`, `file_edit` y Transporte Atómico**
   - Implementar `policy_manage` transaccional, `file_edit` (`patch|delete|move`), extender `file_read`/`file_write` (`hash_fnv1a64`, `content_base64`, `expected_hash`), anti-symlink `O_NOFOLLOW`, `DefaultBodyLimit(8 MiB)` y `with_graceful_shutdown` en `http.rs`.
 - [ ] **L3 — Git Completo y Gates Multi-Stack**
   - Añadir 9 acciones Git seguras en `host_cmd.rs` y presets Node/TS (`pnpm_*`) + `.nemo/gates.yaml` en `local_gate.rs`.

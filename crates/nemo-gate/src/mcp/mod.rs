@@ -5,6 +5,7 @@
 //! ping, tools/list y tools/call. Nada se imprime en stdout al arrancar.
 
 mod cli_ctl;
+pub(crate) mod file_edit;
 mod fs_tools;
 mod gates;
 mod host_cmd;
@@ -13,6 +14,7 @@ mod local_gate;
 mod meta_graph;
 mod wa_dispatch;
 mod opencode;
+mod policy_manage;
 pub(crate) mod proc_util;
 mod sandbox;
 mod schema;
@@ -180,6 +182,8 @@ impl AppState {
                 schemas.push(meta_graph::meta_graph_tool_schema());
                 schemas.push(wa_dispatch::wa_dispatch_tool_schema());
                 schemas.push(cli_ctl::cli_ctl_tool_schema());
+                schemas.push(policy_manage::policy_manage_tool_schema());
+                schemas.push(file_edit::file_edit_tool_schema());
                 Some(to_value(serde_json::json!({ "tools": schemas }))?)
             }
             "tools/call" => Some(self.handle_tool_call(params).await?),
@@ -214,6 +218,8 @@ impl AppState {
             "meta_graph" => Some(self.tool_meta_graph(params).await?),
             "wa_dispatch" => Some(self.tool_wa_dispatch(params).await?),
             "cli_ctl" => Some(self.tool_cli_ctl(params).await?),
+            "policy_manage" => Some(policy_manage::handle_policy_manage(self, params).await?),
+            "file_edit" => Some(file_edit::handle_file_edit(self, params).await?),
             _ => {
                 if is_notification {
                     None
@@ -283,6 +289,8 @@ impl AppState {
             "meta_graph" => self.tool_meta_graph(arguments).await,
             "wa_dispatch" => self.tool_wa_dispatch(arguments).await,
             "cli_ctl" => self.tool_cli_ctl(arguments).await,
+            "policy_manage" => policy_manage::handle_policy_manage(self, arguments).await,
+            "file_edit" => file_edit::handle_file_edit(self, arguments).await,
             _ => {
                 return Err(GateError::PolicyDenied(format!(
                     "herramienta desconocida: {name}"

@@ -147,6 +147,8 @@ pub struct FileReadParams {
     pub start_line: u64,
     #[serde(default)]
     pub end_line: u64,
+    #[serde(default)]
+    pub as_base64: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, JsonSchema)]
@@ -377,7 +379,13 @@ pub struct CreateRepoResult {
 pub struct FileWriteParams {
     pub repo: String,
     pub path: String,
-    pub content: String,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub content_base64: Option<String>,
+    #[serde(default)]
+    pub expected_hash: Option<String>,
+    #[serde(default)]
     pub commit_message: Option<String>,
 }
 
@@ -386,6 +394,8 @@ pub struct FileWriteResult {
     pub repo: String,
     pub path: String,
     pub committed: bool,
+    pub hash_fnv1a64: String,
+    pub bytes: usize,
 }
 
 /// Params de `ctx_resume`: lee `.nemo/STATE.sil` y devuelve su hash FNV-1a (CAS).

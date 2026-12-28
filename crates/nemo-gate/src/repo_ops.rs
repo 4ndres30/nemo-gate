@@ -1,10 +1,11 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! Operaciones de repositorio para `create_repo` y `file_write`.
-//! Cero shell: solo `std::process::Command` directo.
+//! Cero shell: solo `std::process::Command` directo, `O_NOFOLLOW` anti-symlink y CAS FNV-1a.
 
-use crate::mcp::normalize_slug;
-use crate::mcp::AppState;
+use crate::mcp::file_edit::{read_file_nofollow, reject_symlink_ancestors, write_atomic_nofollow};
+use crate::mcp::{normalize_slug, AppState};
+use base64::Engine;
 use nemo_core::error::GateError;
 use nemo_core::policy::Policy;
 use nemo_core::types::RepoSlug;
@@ -12,6 +13,8 @@ use serde_json::Value;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+
+const MAX_WRITE_BYTES: usize = 6 * 1024 * 1024;
 
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct CreateRepoParams {
@@ -37,7 +40,13 @@ pub struct CreateRepoResult {
 pub struct FileWriteParams {
     pub repo: String,
     pub path: String,
-    pub content: String,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub content_base64: Option<String>,
+    #[serde(default)]
+    pub expected_hash: Option<String>,
+    #[serde(default)]
     pub commit_message: Option<String>,
 }
 
@@ -46,6 +55,8 @@ pub struct FileWriteResult {
     pub repo: String,
     pub path: String,
     pub committed: bool,
+    pub hash_fnv1a64: String,
+    pub bytes: usize,
 }
 
 fn default_true() -> bool {
@@ -203,6 +214,28 @@ pub async fn file_write(state: &AppState, params: Value) -> Result<Value, GateEr
             "escritura directa sobre policy.yaml prohibida; usa policy_manage".into(),
         ));
     }
+    let payload: Vec<u8> = match (p.content, p.content_base64) {
+        (Some(_), Some(_)) => {
+            return Err(GateError::InvalidParams(
+                "especifica solo content o content_base64, no ambos".into(),
+            ));
+        }
+        (Some(text), None) => text.into_bytes(),
+        (None, Some(b64)) => base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .map_err(|e| GateError::InvalidParams(format!("content_base64 invalido: {e}")))?,
+        (None, None) => {
+            return Err(GateError::InvalidParams(
+                "file_write requiere content o content_base64".into(),
+            ));
+        }
+    };
+    if payload.len() > MAX_WRITE_BYTES {
+        return Err(GateError::InvalidParams(format!(
+            "payload excede limite maximo de {} bytes",
+            MAX_WRITE_BYTES
+        )));
+    }
     let slug_str = normalize_slug(&p.repo);
     let slug = RepoSlug::new(&slug_str)
         .map_err(|e| GateError::PolicyDenied(format!("slug invalido: {e}")))?;
@@ -215,16 +248,24 @@ pub async fn file_write(state: &AppState, params: Value) -> Result<Value, GateEr
     let repo_lock = state.repo_lock(slug.as_str());
     let _guard = repo_lock.lock().await;
     let root_path = Path::new(repo_root);
-    let full_path = root_path.join(&p.path);
-    if let Some(parent) = full_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| GateError::GitExec(format!("no se pudo crear padre: {e}")))?;
+    let full_path = reject_symlink_ancestors(root_path, &p.path)?;
+
+    if let Some(ref exp) = p.expected_hash {
+        let cur_hash = if full_path.exists() {
+            let cur_bytes = read_file_nofollow(&full_path, MAX_WRITE_BYTES)?;
+            format!("{:016x}", AppState::fnv1a_64(&cur_bytes))
+        } else {
+            String::new()
+        };
+        if exp != &cur_hash {
+            return Err(GateError::StateCas(format!(
+                "CAS mismatch en {}: esperado='{exp}', actual='{cur_hash}'",
+                p.path
+            )));
+        }
     }
-    let tmp_path = full_path.with_extension("nemo-tmp");
-    fs::write(&tmp_path, &p.content)
-        .map_err(|e| GateError::GitExec(format!("no se pudo escribir temporal: {e}")))?;
-    fs::rename(&tmp_path, &full_path)
-        .map_err(|e| GateError::GitExec(format!("no se pudo renombrar: {e}")))?;
+
+    let hash_fnv1a64 = write_atomic_nofollow(root_path, &p.path, &payload)?;
     let mut committed = false;
     if let Some(msg) = &p.commit_message {
         if !msg.is_empty() {
@@ -241,6 +282,8 @@ pub async fn file_write(state: &AppState, params: Value) -> Result<Value, GateEr
         repo: p.repo,
         path: p.path,
         committed,
+        hash_fnv1a64,
+        bytes: payload.len(),
     })
     .map_err(|e| GateError::GithubApi(format!("serializacion fallo: {e}")))
 }
