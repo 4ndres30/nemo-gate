@@ -1,5 +1,5 @@
 @state
-focus = Bloque 1, Bloque 2 y parche P2 de truncamiento en repo_search completados y compilados en release
-next = Reiniciar nemo-gate.service para activar el nuevo binario y pasar al siguiente repositorio o commit
+focus = Plan Maestro Control Total (L0-L6) registrado en .nemo/PLAN_CONTROL_TOTAL.sil y .nemo/PLAN.md; policy.yaml desbloqueado
+next = Ejecutar Lote L0 (PolicyStore LKG + RepoSlug case-insensitive + 3 parches P0 bwrap/env_clear + start-tunnel 8788 + MAP.sil)
 blocked_by = none
-last_verified = clippy 0 warnings, 69/69 tests verde (35 nemo-core, 28 nemo-gate, 6 nex0-kernels), build_silicon release verde
+last_verified = repos_list_ok (14 repos), 130/130 tests baseline (3f68b4e), auditoria A1-A8 y arquitectura ARQ1-ARQ8 cerradas

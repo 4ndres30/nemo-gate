@@ -1,37 +1,33 @@
-# Plan Atómico — Nemo Gate P0 + Puente OpenCode
+# Plan Maestro — Nemo Gate Control Total Autónomo (L0 → L6)
 
-Regla global: `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]` en código y tests. Cero `sh -c`. Cero logs en `stdout` (solo `stderr`).
+Regla global: `#![deny(warnings, clippy::unwrap_used, clippy::expect_used, clippy::panic)]` en código y tests. Cero Python. Cero `sh -c` (`no_shell=true`). Techo: `<= 600 LOC` productivas por módulo, `<= 38` tools MCP y `<= 15 KiB` compact JSON en `tools/list`. Artefacto máquina canónico: `.nemo/PLAN_CONTROL_TOTAL.sil`.
+
+## Fase 1 — Histórica Cerrada (T1–T6)
 
 - [x] **T1 — Auth P0 y errores HTTP (`crates/nemo-gate/src/http.rs`)**
-  - En `validate_oauth_request` (576-610) y `mcp_handler_path` (469): eliminar `Basic `, rechazar `?token=`, aceptar solo 1 header `Authorization: Bearer <token>` y comparar tokens en tiempo constante (SHA-256 + XOR byte a byte sin corte temprano).
-  - En `build_response` (559-571): preservar el `id` JSON-RPC original y loguear `eprintln!("[http] error ({rpc_method}): {error}")`.
-  - Verificar: `cargo test -p nemo-gate`
-
 - [x] **T2 — Errores MCP y Política P0 (`crates/nemo-gate/src/mcp.rs`)**
-  - En `handle_tool_call` (142-174): capturar `Err(err)` y devolver `Ok(json!({"content":[{"type":"text","text":format!("[{}] {}", err.code(), err)}],"isError":true}))`.
-  - Aplicar `normalize_slug(&p.repo)` en todos los handlers.
-  - Exigir `policy.validate_repo(&slug)?` en `tool_submit_verdict`, `tool_merge_pr` (+ `auto_merge_enabled`) y `tool_diff_symbol`.
-  - En `collect_tree` (812-846): ignorar symlinks (`symlink_metadata`) y saltar rutas que coincidan con `policy.forbidden`.
-  - En `load_policy` (176-187): invalidar caché si cambia `(mtime, len)` de `policy.yaml`.
-  - Verificar: `cargo clippy --workspace --all-targets -- -D warnings`
-
 - [x] **T3 — Runtime Multi-Thread (`crates/nemo-gate/Cargo.toml`, `src/main.rs`)**
-  - Añadir features `"rt-multi-thread"` y `"time"` a `tokio` en `crates/nemo-gate/Cargo.toml`.
-  - Cambiar `#[tokio::main(flavor = "current_thread")]` en `main.rs:84` a `#[tokio::main(flavor = "multi_thread", worker_threads = 4)]`.
-  - Verificar: `cargo check --workspace`
-
 - [x] **T4 — Puente 1: `read_ai_map` (`mcp_tools.rs`, `mcp.rs`)**
-  - Registrar schema y handler `read_ai_map { repo: String }`.
-  - Validar `normalize_slug` + `policy.validate_repo` + `local_path`, leer `<repo_root>/.nemo/MAP.sil` y devolver `{ repo, path, bytes, content }`.
-  - Verificar: `cargo check --workspace`
-
 - [x] **T5 — Puente 2: `run_local_gate` (`mcp_tools.rs`, `mcp.rs`)**
-  - Registrar schema y handler `run_local_gate { repo: String, gate: String }`.
-  - Enum cerrado (`"check"`, `"clippy"`, `"test"`, `"build_silicon"` -> `Command::new("cargo")` en `local_path`, timeout 180 s, `stdout`/`stderr` truncados a últimos 16 KiB UTF-8). Cualquier otro valor -> `PolicyDenied`.
-  - Verificar: `cargo clippy --workspace --all-targets -- -D warnings`
-
 - [x] **T6 — Puente 3: `dispatch_opencode` + Tests (`mcp_tools.rs`, `mcp.rs`)**
-  - Registrar `dispatch_opencode { repo, task_prompt, allowed_files: Vec<String>, timeout_secs: u64 }`.
-  - Validar `repo`, rechazar `..` o `policy.forbidden` en `allowed_files`, ejecutar `Command::new("opencode").args(["run", &full_prompt])` en `local_path` (timeout `clamp(30, 300)`, default 180 s), auditar `git status --porcelain` y `git diff --stat` contra `policy.forbidden`.
-  - Añadir 4 tests unitarios: `Basic` -> false, `?token=` -> false, `run_local_gate("rm -rf")` -> Err, `dispatch_opencode` con `.env`/`../` -> Err.
-  - Verificar: `cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo build --release`
+
+## Fase 2 — Plan Maestro de Control Total (L0 → L6)
+
+- [ ] **L0 — Anti-Autobloqueo, Higiene y Parches P0**
+  - Implementar `RepoSlug` case-insensitive + `PolicyStore` con LKG en RAM + `.policy.yaml.bak`, bloquear `file_write` sobre `policy.yaml`, y restaurar limpiamente los repos intencionales (`Web-IA-Studio`, `Web-IA-studio-2`, `terapeutas-austral-app-V2.0` ARCHIVED) sin solapamiento.
+  - Tapar 3 huecos P0: ocultar `$HOME` en `bwrap` (`opencode.rs:498-575`), eliminar montaje `$XDG_RUNTIME_DIR/bus` (`opencode.rs:438-446`), añadir `env_clear()` en `cli_ctl.rs:408-418`.
+  - Higiene: `start-tunnel.sh:13,29` (`:8787` -> `:8788`), `.gitignore` (`.wrangler/`), `.nemo/MAP.sil` (`cli_ctl.rs`, `wa_dispatch.rs`).
+- [ ] **L1 — Núcleo de Seguridad, Redacción, WAL y Hardware LENOVO 80SX**
+  - Crear `nemo_core::redact`, `nemo_core::audit` (`audit.jsonl` WAL rotado 10 MiB, `0600`), `mcp/proc_util.rs` (`RingBuffer` 128K/64K + proyección 16K + `heavy_proc_sem=2`).
+  - Dividir `opencode.rs` en `mcp/sandbox.rs`, `mcp/local_gate.rs` y `mcp/opencode.rs` (`<= 500 LOC`).
+  - Hardware-tuning LENOVO 80SX: auto-detección DRM iGPU/dGPU en `host_status.rs`, `worker_threads=2` en `main.rs`, `jobs=2` en `.cargo/config.toml`, actualizar `nemo-compute/src/guardrails.rs`.
+- [ ] **L2 — `policy_manage`, `file_edit` y Transporte Atómico**
+  - Implementar `policy_manage` transaccional, `file_edit` (`patch|delete|move`), extender `file_read`/`file_write` (`hash_fnv1a64`, `content_base64`, `expected_hash`), anti-symlink `O_NOFOLLOW`, `DefaultBodyLimit(8 MiB)` y `with_graceful_shutdown` en `http.rs`.
+- [ ] **L3 — Git Completo y Gates Multi-Stack**
+  - Añadir 9 acciones Git seguras en `host_cmd.rs` y presets Node/TS (`pnpm_*`) + `.nemo/gates.yaml` en `local_gate.rs`.
+- [ ] **L4 — Control de Host (`host_run`, `host_inspect`, `systemd`, Self-Upgrade)**
+  - Implementar `host_run`, `host_inspect`, ciclo de vida `systemd --user` (14 unidades + `ta-finance-worker.service` RO), `install_release_bin` anti-`ETXTBSY` y auto-reinicio vía `systemd-run --user --on-active=1s`.
+- [ ] **L5 — `env_manage` Ciego, `mp_dispatch`, `ta_dispatch` y `cli_ctl` Extendido**
+  - Implementar `env_manage` (4 scopes, `0600` atómico, bloqueo `NEMO_GATE_TOKEN`), `mp_dispatch` (`:8791`), `ta_dispatch` (`:8787` + UDS `ta-fin.sock` `SO_PEERCRED` + `ctok`) y extensiones/endurecimiento `cli_ctl` (`pnpm`, `node`, `psql`, `tailscale`, `wrangler`).
+- [ ] **L6 — Cierre AI-Native, Gate de Presupuesto MCP y Verificación E2E**
+  - Gate CI `tools.len() == 38` y `tools_list_bytes <= 15360`, sincronización final `.nemo/{MAP,STATE,PLAN_CONTROL_TOTAL}.sil`, `scripts/gate.sh` exit `0`, `install_release_bin` y self-restart en LENOVO 80SX.
