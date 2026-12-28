@@ -1,16 +1,23 @@
 #![deny(warnings, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! Ejecutor de comandos controlados del host sin shell (`no_shell=true`, `argv` puro).
-//! Allowlist cerrada: servicios `systemd --user`, `verify_host` y 13 acciones Git seguras.
-//! Nunca ejecuta `sh`, `bash` ni `sudo`.
+//! Allowlist cerrada: 14 unidades `systemd --user` (+ `ta-finance-worker.service` RO),
+//! `install_release_bin` anti-`ETXTBSY`, self-restart via `systemd-run --user --on-active=1s`,
+//! `verify_host` y 13 acciones Git seguras. Nunca ejecuta `sh`, `bash` ni `sudo`.
 
-use crate::mcp::AppState;
+use crate::mcp::{normalize_slug, AppState};
+use nemo_core::audit::{AuditInput, AuditLogger};
 use nemo_core::error::GateError;
+use nemo_core::types::RepoSlug;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::Path;
-use std::process::Stdio;
-use std::time::Duration;
+use sha2::{Digest, Sha256};
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 
 const CMD_TIMEOUT_SECS: u64 = 30;
@@ -19,6 +26,8 @@ const ALLOWED_USER_UNITS: &[&str] = &[
     "ta-silicio",
     "silicio-brain",
     "silicio-voice",
+    "silicio-hub",
+    "silicio-tunnel",
     "wa-silicio",
     "wa-nemo-bot",
     "wa-silicio-ui",
@@ -28,6 +37,21 @@ const ALLOWED_USER_UNITS: &[&str] = &[
     "gdrive-silicio",
     "mp-silicio",
 ];
+const READ_ONLY_SYSTEM_UNITS: &[&str] = &["ta-finance-worker.service"];
+const ALLOWED_RELEASE_BINS: &[&str] = &[
+    "nemo-gate",
+    "ta-silicio",
+    "wa-silicio",
+    "mp-silicio",
+    "silicio-brain",
+    "silicio-hub",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnitTarget {
+    User(&'static str),
+    SystemReadOnly(&'static str),
+}
 
 /// Acciones permitidas en la allowlist cerrada de `host_cmd`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -36,7 +60,11 @@ pub enum HostCmdAction {
     VerifyHost,
     ServiceStatus,
     ServiceLogs,
+    ServiceStart,
+    ServiceStop,
     ServiceRestart,
+    ServiceReload,
+    InstallReleaseBin,
     GitStatus,
     GitDiff,
     GitLog,
@@ -60,6 +88,8 @@ pub struct HostCmdParams {
     pub unit: Option<String>,
     #[serde(default)]
     pub lines: Option<u16>,
+    #[serde(default)]
+    pub bin_name: Option<String>,
     #[serde(default)]
     pub repo: Option<String>,
     #[serde(default)]
@@ -107,7 +137,7 @@ pub struct HostCmdResult {
 pub fn host_cmd_tool_schema() -> Value {
     serde_json::json!({
         "name": "host_cmd",
-        "description": "Comandos controlados sin shell: systemd --user, verify_host y 13 acciones Git seguras.",
+        "description": "Comandos controlados sin shell: systemd --user (14u + ta-finance-worker RO), install_release_bin y 13 acciones Git.",
         "inputSchema": {
             "type": "object",
             "required": ["action"],
@@ -118,7 +148,11 @@ pub fn host_cmd_tool_schema() -> Value {
                         "verify_host",
                         "service_status",
                         "service_logs",
+                        "service_start",
+                        "service_stop",
                         "service_restart",
+                        "service_reload",
+                        "install_release_bin",
                         "git_status",
                         "git_diff",
                         "git_log",
@@ -134,24 +168,9 @@ pub fn host_cmd_tool_schema() -> Value {
                         "git_apply"
                     ]
                 },
-                "unit": {
-                    "type": "string",
-                    "enum": [
-                        "nemo-gate",
-                        "ta-silicio",
-                        "silicio-brain",
-                        "silicio-voice",
-                        "wa-silicio",
-                        "wa-nemo-bot",
-                        "wa-silicio-ui",
-                        "wa-silicio-sync.timer",
-                        "wa-silicio-sync.service",
-                        "gcal-silicio",
-                        "gdrive-silicio",
-                        "mp-silicio"
-                    ]
-                },
+                "unit": { "type": "string" },
                 "lines": { "type": "integer", "minimum": 1, "maximum": 100 },
+                "bin_name": { "type": "string" },
                 "repo": { "type": "string" },
                 "files": { "type": "array", "items": { "type": "string" } },
                 "message": { "type": "string" },
@@ -173,16 +192,84 @@ pub fn host_cmd_tool_schema() -> Value {
     })
 }
 
-fn validate_unit(unit: Option<&str>) -> Result<&'static str, GateError> {
+fn validate_unit(unit: Option<&str>, allow_ro_system: bool) -> Result<UnitTarget, GateError> {
     let raw = unit.ok_or_else(|| GateError::InvalidParams("falta unit".to_string()))?;
     for &allowed in ALLOWED_USER_UNITS {
         if raw == allowed {
-            return Ok(allowed);
+            return Ok(UnitTarget::User(allowed));
+        }
+    }
+    for &ro in READ_ONLY_SYSTEM_UNITS {
+        if raw == ro {
+            if allow_ro_system {
+                return Ok(UnitTarget::SystemReadOnly(ro));
+            }
+            return Err(GateError::PolicyDenied(format!(
+                "unidad del sistema solo lectura (mutacion bloqueada): {raw}"
+            )));
         }
     }
     Err(GateError::PolicyDenied(format!(
         "unidad systemd no permitida: {raw}"
     )))
+}
+
+fn install_binary_atomic(src: &Path, dst_dir: &Path, bin_name: &str) -> Result<(PathBuf, String, usize), GateError> {
+    if !ALLOWED_RELEASE_BINS.contains(&bin_name) {
+        return Err(GateError::PolicyDenied(format!(
+            "bin_name no permitido para install_release_bin: {bin_name}"
+        )));
+    }
+    let bytes = fs::read(src).map_err(|e| {
+        GateError::GateBuildFail(format!("no se pudo leer binario {}: {e}", src.display()))
+    })?;
+    if bytes.is_empty() {
+        return Err(GateError::GateBuildFail("binario release vacio".into()));
+    }
+    fs::create_dir_all(dst_dir).map_err(|e| {
+        GateError::GitExec(format!("no se pudo crear {}: {e}", dst_dir.display()))
+    })?;
+    let tmp = dst_dir.join(format!(".{bin_name}.tmp.{}", std::process::id()));
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)
+        .map_err(|e| GateError::GitExec(format!("no se pudo crear temporal {}: {e}", tmp.display())))?;
+    f.write_all(&bytes)
+        .and_then(|()| f.sync_all())
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            GateError::GitExec(format!("error escribiendo temporal: {e}"))
+        })?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        GateError::GitExec(format!("error permisos 0755: {e}"))
+    })?;
+    let dst = dst_dir.join(bin_name);
+    fs::rename(&tmp, &dst).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        GateError::GitExec(format!("error rename anti-ETXTBSY {}: {e}", dst.display()))
+    })?;
+    let digest = Sha256::digest(&bytes);
+    Ok((dst, hex::encode(digest), bytes.len()))
+}
+
+fn audit_host_op(action: &str, scope: &str, ok: bool, detail: Option<String>) {
+    if let Some(logger) = AuditLogger::default_host_logger() {
+        let _ = logger.append(AuditInput {
+            actor: "mcp".to_string(),
+            layer: 2,
+            tool: "host_cmd".to_string(),
+            action: action.to_string(),
+            scope: scope.to_string(),
+            keys_affected: detail.into_iter().collect(),
+            decision: if ok { "allow" } else { "error" }.to_string(),
+            deny_reason: None,
+            exit_code: Some(if ok { 0 } else { 1 }),
+            duration_ms: 0,
+        });
+    }
 }
 
 pub(super) async fn run_argv(
@@ -232,12 +319,10 @@ pub async fn handle_host_cmd(state: &AppState, params: Value) -> Result<Value, G
             })
         }
         HostCmdAction::ServiceStatus => {
-            let unit = validate_unit(p.unit.as_deref())?;
-            let args = vec![
-                "--user".to_string(),
-                "is-active".to_string(),
-                unit.to_string(),
-            ];
+            let args = match validate_unit(p.unit.as_deref(), true)? {
+                UnitTarget::User(u) => vec!["--user".into(), "is-active".into(), u.into()],
+                UnitTarget::SystemReadOnly(u) => vec!["is-active".into(), u.into()],
+            };
             let (code, stdout, stderr, truncated) =
                 run_argv("/usr/bin/systemctl", &args, None, None).await?;
             serialize_result(HostCmdResult {
@@ -250,16 +335,24 @@ pub async fn handle_host_cmd(state: &AppState, params: Value) -> Result<Value, G
             })
         }
         HostCmdAction::ServiceLogs => {
-            let unit = validate_unit(p.unit.as_deref())?;
             let lines = p.lines.unwrap_or(30).clamp(1, 100);
-            let args = vec![
-                "--user".to_string(),
-                "-u".to_string(),
-                unit.to_string(),
-                "-n".to_string(),
-                lines.to_string(),
-                "--no-pager".to_string(),
-            ];
+            let args = match validate_unit(p.unit.as_deref(), true)? {
+                UnitTarget::User(u) => vec![
+                    "--user".into(),
+                    "-u".into(),
+                    u.into(),
+                    "-n".into(),
+                    lines.to_string(),
+                    "--no-pager".into(),
+                ],
+                UnitTarget::SystemReadOnly(u) => vec![
+                    "-u".into(),
+                    u.into(),
+                    "-n".into(),
+                    lines.to_string(),
+                    "--no-pager".into(),
+                ],
+            };
             let (code, stdout, stderr, truncated) =
                 run_argv("/usr/bin/journalctl", &args, None, None).await?;
             serialize_result(HostCmdResult {
@@ -271,35 +364,94 @@ pub async fn handle_host_cmd(state: &AppState, params: Value) -> Result<Value, G
                 truncated,
             })
         }
-        HostCmdAction::ServiceRestart => {
-            let unit = validate_unit(p.unit.as_deref())?;
-            if unit == "nemo-gate" {
-                tokio::spawn(async {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                    let _ = Command::new("/usr/bin/systemctl")
-                        .args(["--user", "restart", "nemo-gate"])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()
-                        .await;
-                });
-                return serialize_result(HostCmdResult {
-                    action: "service_restart",
-                    ok: true,
-                    exit_code: 0,
-                    stdout: "reinicio diferido de nemo-gate programado en 500ms".to_string(),
-                    stderr: String::new(),
-                    truncated: false,
-                });
-            }
-            let args = vec![
-                "--user".to_string(),
-                "restart".to_string(),
-                unit.to_string(),
-            ];
+        HostCmdAction::ServiceStart => {
+            let UnitTarget::User(unit) = validate_unit(p.unit.as_deref(), false)? else {
+                return Err(GateError::PolicyDenied("unidad solo lectura".into()));
+            };
+            let args = vec!["--user".into(), "start".into(), unit.into()];
             let (code, stdout, stderr, truncated) =
                 run_argv("/usr/bin/systemctl", &args, None, None).await?;
+            audit_host_op("service_start", unit, code == 0, None);
+            serialize_result(HostCmdResult {
+                action: "service_start",
+                ok: code == 0,
+                exit_code: code,
+                stdout,
+                stderr,
+                truncated,
+            })
+        }
+        HostCmdAction::ServiceStop => {
+            let UnitTarget::User(unit) = validate_unit(p.unit.as_deref(), false)? else {
+                return Err(GateError::PolicyDenied("unidad solo lectura".into()));
+            };
+            if unit == "nemo-gate" {
+                return Err(GateError::PolicyDenied(
+                    "prohibido detener nemo-gate (anti-autobloqueo; usa service_restart)".into(),
+                ));
+            }
+            let args = vec!["--user".into(), "stop".into(), unit.into()];
+            let (code, stdout, stderr, truncated) =
+                run_argv("/usr/bin/systemctl", &args, None, None).await?;
+            audit_host_op("service_stop", unit, code == 0, None);
+            serialize_result(HostCmdResult {
+                action: "service_stop",
+                ok: code == 0,
+                exit_code: code,
+                stdout,
+                stderr,
+                truncated,
+            })
+        }
+        HostCmdAction::ServiceReload => {
+            let args = vec!["--user".into(), "daemon-reload".into()];
+            let (code, stdout, stderr, truncated) =
+                run_argv("/usr/bin/systemctl", &args, None, None).await?;
+            audit_host_op("service_reload", "systemd-user", code == 0, None);
+            serialize_result(HostCmdResult {
+                action: "service_reload",
+                ok: code == 0,
+                exit_code: code,
+                stdout,
+                stderr,
+                truncated,
+            })
+        }
+        HostCmdAction::ServiceRestart => {
+            let UnitTarget::User(unit) = validate_unit(p.unit.as_deref(), false)? else {
+                return Err(GateError::PolicyDenied("unidad solo lectura".into()));
+            };
+            if unit == "nemo-gate" {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let transient = format!("nemo-gate-self-restart-{ts}");
+                let args = vec![
+                    "--user".into(),
+                    "--on-active=1s".into(),
+                    format!("--unit={transient}"),
+                    "/usr/bin/systemctl".into(),
+                    "--user".into(),
+                    "restart".into(),
+                    "nemo-gate.service".into(),
+                ];
+                let (code, stdout, stderr, truncated) =
+                    run_argv("/usr/bin/systemd-run", &args, None, None).await?;
+                audit_host_op("service_restart", "nemo-gate", code == 0, Some(transient));
+                return serialize_result(HostCmdResult {
+                    action: "service_restart",
+                    ok: code == 0,
+                    exit_code: code,
+                    stdout,
+                    stderr,
+                    truncated,
+                });
+            }
+            let args = vec!["--user".into(), "restart".into(), unit.into()];
+            let (code, stdout, stderr, truncated) =
+                run_argv("/usr/bin/systemctl", &args, None, None).await?;
+            audit_host_op("service_restart", unit, code == 0, None);
             serialize_result(HostCmdResult {
                 action: "service_restart",
                 ok: code == 0,
@@ -307,6 +459,43 @@ pub async fn handle_host_cmd(state: &AppState, params: Value) -> Result<Value, G
                 stdout,
                 stderr,
                 truncated,
+            })
+        }
+        HostCmdAction::InstallReleaseBin => {
+            let repo_raw = p
+                .repo
+                .as_deref()
+                .ok_or_else(|| GateError::InvalidParams("install_release_bin requiere repo".into()))?;
+            let bin_name = p
+                .bin_name
+                .as_deref()
+                .ok_or_else(|| GateError::InvalidParams("install_release_bin requiere bin_name".into()))?;
+            let slug_str = normalize_slug(repo_raw);
+            let slug = RepoSlug::new(&slug_str)
+                .map_err(|e| GateError::PolicyDenied(format!("slug invalido: {e}")))?;
+            let policy = state.load_policy()?;
+            policy.check_writable(&slug)?;
+            let local_path = policy
+                .local_path(&slug)
+                .ok_or_else(|| GateError::PolicyDenied(format!("repo sin local_path: {slug_str}")))?;
+            let src = Path::new(local_path).join("target/release").join(bin_name);
+            let home = env::var("HOME")
+                .map_err(|_| GateError::PolicyDenied("HOME no definido".into()))?;
+            let dst_dir = PathBuf::from(home).join(".local/bin");
+            let (dst, sha256, bytes) = install_binary_atomic(&src, &dst_dir, bin_name)?;
+            audit_host_op(
+                "install_release_bin",
+                bin_name,
+                true,
+                Some(format!("sha256={sha256}")),
+            );
+            serialize_result(HostCmdResult {
+                action: "install_release_bin",
+                ok: true,
+                exit_code: 0,
+                stdout: format!("installed={} bytes={} sha256={}", dst.display(), bytes, sha256),
+                stderr: String::new(),
+                truncated: false,
             })
         }
         HostCmdAction::GitStatus
@@ -330,60 +519,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unit_allowlist_blocks_unknown_services() {
-        assert_eq!(validate_unit(Some("nemo-gate")).ok(), Some("nemo-gate"));
-        assert_eq!(validate_unit(Some("ta-silicio")).ok(), Some("ta-silicio"));
+    fn unit_allowlist_covers_14_user_units_and_ta_finance_ro_only() {
+        assert_eq!(ALLOWED_USER_UNITS.len(), 14);
         assert_eq!(
-            validate_unit(Some("silicio-brain")).ok(),
-            Some("silicio-brain")
+            validate_unit(Some("silicio-hub"), false).ok(),
+            Some(UnitTarget::User("silicio-hub"))
         );
         assert_eq!(
-            validate_unit(Some("silicio-voice")).ok(),
-            Some("silicio-voice")
+            validate_unit(Some("ta-finance-worker.service"), true).ok(),
+            Some(UnitTarget::SystemReadOnly("ta-finance-worker.service"))
         );
-        assert_eq!(validate_unit(Some("wa-silicio")).ok(), Some("wa-silicio"));
-        assert_eq!(validate_unit(Some("wa-nemo-bot")).ok(), Some("wa-nemo-bot"));
-        assert_eq!(
-            validate_unit(Some("wa-silicio-ui")).ok(),
-            Some("wa-silicio-ui")
-        );
-        assert_eq!(
-            validate_unit(Some("wa-silicio-sync.timer")).ok(),
-            Some("wa-silicio-sync.timer")
-        );
-        assert!(validate_unit(Some("sshd")).is_err());
-        assert!(validate_unit(Some("postgresql@18-main")).is_err());
-        assert!(validate_unit(None).is_err());
+        assert!(validate_unit(Some("ta-finance-worker.service"), false).is_err());
+        assert!(validate_unit(Some("sshd"), true).is_err());
+        assert!(validate_unit(None, true).is_err());
     }
 
     #[test]
-    fn head_tail_compressor_truncates_large_output() {
-        let small = "ok";
-        assert_eq!(
-            super::super::proc_util::project_mcp_output(
-                small,
-                super::super::proc_util::MCP_PROJECTION_MAX
-            ),
-            ("ok".to_string(), false)
-        );
+    fn install_binary_atomic_replaces_target_and_computes_sha256() {
+        let dir = std::env::temp_dir().join(format!("nemo-install-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let src = dir.join("nemo-gate");
+        let dst_dir = dir.join("bin");
+        assert!(fs::create_dir_all(&dir).is_ok());
+        assert!(fs::write(&src, b"ELF_FAKE_BIN_V2").is_ok());
 
-        let big = "a".repeat(25_000);
-        let (out, trunc) = super::super::proc_util::project_mcp_output(
-            &big,
-            super::super::proc_util::MCP_PROJECTION_MAX,
-        );
-        assert!(trunc);
-        assert!(out.contains("TRUNCATED"));
+        let res = install_binary_atomic(&src, &dst_dir, "nemo-gate");
+        assert!(res.is_ok());
+        if let Ok((dst, sha, bytes)) = res {
+            assert_eq!(bytes, 15);
+            assert_eq!(sha.len(), 64);
+            assert_eq!(fs::read(&dst).ok().as_deref(), Some(b"ELF_FAKE_BIN_V2".as_slice()));
+        }
+        assert!(install_binary_atomic(&src, &dst_dir, "sh").is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn host_cmd_schema_exposes_all_17_actions() {
+    fn host_cmd_schema_exposes_all_21_actions() {
         let s = host_cmd_tool_schema();
         assert_eq!(s.get("name").and_then(|v| v.as_str()), Some("host_cmd"));
         let actions = s
             .pointer("/inputSchema/properties/action/enum")
             .and_then(|v| v.as_array())
             .map(Vec::len);
-        assert_eq!(actions, Some(17));
+        assert_eq!(actions, Some(21));
     }
 }

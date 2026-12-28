@@ -10,6 +10,8 @@ mod fs_tools;
 mod gates;
 mod host_cmd;
 mod host_cmd_git;
+mod host_inspect;
+mod host_run;
 mod host_status;
 mod local_gate;
 mod meta_graph;
@@ -185,6 +187,8 @@ impl AppState {
                 schemas.push(cli_ctl::cli_ctl_tool_schema());
                 schemas.push(policy_manage::policy_manage_tool_schema());
                 schemas.push(file_edit::file_edit_tool_schema());
+                schemas.push(host_run::host_run_tool_schema());
+                schemas.push(host_inspect::host_inspect_tool_schema());
                 Some(to_value(serde_json::json!({ "tools": schemas }))?)
             }
             "tools/call" => Some(self.handle_tool_call(params).await?),
@@ -221,6 +225,8 @@ impl AppState {
             "cli_ctl" => Some(self.tool_cli_ctl(params).await?),
             "policy_manage" => Some(policy_manage::handle_policy_manage(self, params).await?),
             "file_edit" => Some(file_edit::handle_file_edit(self, params).await?),
+            "host_run" => Some(host_run::handle_host_run(self, params).await?),
+            "host_inspect" => Some(host_inspect::handle_host_inspect(params).await?),
             _ => {
                 if is_notification {
                     None
@@ -292,6 +298,8 @@ impl AppState {
             "cli_ctl" => self.tool_cli_ctl(arguments).await,
             "policy_manage" => policy_manage::handle_policy_manage(self, arguments).await,
             "file_edit" => file_edit::handle_file_edit(self, arguments).await,
+            "host_run" => host_run::handle_host_run(self, arguments).await,
+            "host_inspect" => host_inspect::handle_host_inspect(arguments).await,
             _ => {
                 return Err(GateError::PolicyDenied(format!(
                     "herramienta desconocida: {name}"

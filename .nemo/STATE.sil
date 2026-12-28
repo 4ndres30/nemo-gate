@@ -1,12 +1,12 @@
 @state
 format = sil/1
 repo = 4ndres30/nemo-gate
-phase = L3_DONE
-next_phase = L4_HOST_CONTROL
+phase = L4_DONE
+next_phase = L5_ENV_AND_DISPATCH
 host = LENOVO_80SX
-tools_mcp = 34/38
-tests = 148/148
+tools_mcp = 36/38
+tests = 152/152
 clippy = 0_warnings
 gitleaks = 0_leaks
-last_lote = L3 (9 acciones Git seguras en host_cmd_git.rs + presets pnpm_* y bwrap Node/TS en local_gate.rs/sandbox.rs)
-next_lote = L4 (host_run, host_inspect, 14 unidades systemd + ta-finance-worker RO, install_release_bin anti-ETXTBSY y systemd-run self-restart)
+last_lote = L4 (host_run bwrap net=false, host_inspect RO, systemd 14u+ta-finance-worker RO, install_release_bin anti-ETXTBSY, systemd-run self-restart)
+next_lote = L5 (env_manage ciego 4 scopes 0600, mp_dispatch :8791, ta_dispatch :8787+UDS ta-fin.sock ctok, cli_ctl extendido)

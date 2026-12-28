@@ -47,8 +47,10 @@ crates/nemo-gate/src/mcp/fs_tools.rs | handlers de arbol, lectura con hash/base6
 crates/nemo-gate/src/mcp/file_edit.rs | edicion atomica patch/delete/move con CAS FNV-1a y primitivas anti-symlink O_NOFOLLOW | file_edit_tool_schema, handle_file_edit, reject_symlink_ancestors, read_file_nofollow, write_atomic_nofollow
 crates/nemo-gate/src/mcp/policy_manage.rs | gestion transaccional de policy.yaml con CAS FNV-1a, .bak, rollback y anti-autobloqueo | policy_manage_tool_schema, handle_policy_manage, PolicyManageAction
 crates/nemo-gate/src/mcp/cli_ctl.rs | ejecutor controlado sin shell para CLIs del host con RingBuffer, redaccion y env_clear | cli_ctl_tool_schema, handle_cli_ctl
-crates/nemo-gate/src/mcp/host_cmd.rs | ejecutor de comandos controlados del host sin shell (systemd, verify_host, 13 acciones Git) | host_cmd_tool_schema, handle_host_cmd, HostCmdAction
+crates/nemo-gate/src/mcp/host_cmd.rs | systemd --user (14u + ta-finance-worker RO), install_release_bin anti-ETXTBSY, self-restart systemd-run y 13 acciones Git | host_cmd_tool_schema, handle_host_cmd, HostCmdAction
 crates/nemo-gate/src/mcp/host_cmd_git.rs | handlers de las 13 acciones Git seguras sin shell con auditoria WAL y anti-destruccion | handle_git_action, validate_git_ref, validate_rel_path, extract_patch_paths
+crates/nemo-gate/src/mcp/host_inspect.rs | inspeccion RO de /proc, /run/user/<uid>, puertos TCP LISTEN, procesos, UDS y unidades systemd | host_inspect_tool_schema, handle_host_inspect, parse_proc_net_tcp
+crates/nemo-gate/src/mcp/host_run.rs | ejecutor ad-hoc en sandbox bwrap fail-closed (net=false por defecto, allowlist sin shell, WAL) | host_run_tool_schema, handle_host_run, validate_host_run
 crates/nemo-gate/src/mcp/host_status.rs | telemetria de solo lectura del host via /sys y /proc con auto-deteccion DRM iGPU/dGPU | host_status_tool_schema, collect_host_status, handle_host_status
 crates/nemo-gate/src/mcp/local_gate.rs | puertas locales multi-stack (Rust + Node/TS pnpm_* + .nemo/gates.yaml) en bwrap y CAS STATE.sil | tool_run_local_gate, resolve_builtin_gate, tool_ctx_resume, tool_ctx_checkpoint, validate_argv
 crates/nemo-gate/src/mcp/meta_graph.rs | auditoria de solo lectura Meta Graph API y WABA sin exponer secretos | meta_graph_tool_schema, handle_meta_graph, MetaGraphAction
@@ -61,8 +63,8 @@ crates/nemo-gate/src/mcp/tests.rs | bateria de tests unitarios e integrados de h
 @edges
 nemo-gate/main -> nemo-gate/http, nemo-gate/mcp/mod, nemo-gate/github
 nemo-gate/http -> nemo-gate/mcp/mod, nemo-gate/oauth
-nemo-gate/mcp/mod -> nemo-gate/mcp/{schema,gates,fs_tools,file_edit,policy_manage,cli_ctl,host_cmd,host_cmd_git,host_status,local_gate,meta_graph,opencode,proc_util,sandbox,wa_dispatch}, nemo-gate/mcp_tools, nemo-gate/repo_ops, nemo-compute/mcp
-nemo-gate/mcp/{gates,fs_tools,file_edit,policy_manage,cli_ctl,host_cmd,host_cmd_git,local_gate,opencode,proc_util,sandbox,wa_dispatch} -> nemo-core/{policy,git_cli,types,index,error,redact,audit}, nemo-gate/github
+nemo-gate/mcp/mod -> nemo-gate/mcp/{schema,gates,fs_tools,file_edit,policy_manage,cli_ctl,host_cmd,host_cmd_git,host_inspect,host_run,host_status,local_gate,meta_graph,opencode,proc_util,sandbox,wa_dispatch}, nemo-gate/mcp_tools, nemo-gate/repo_ops, nemo-compute/mcp
+nemo-gate/mcp/{gates,fs_tools,file_edit,policy_manage,cli_ctl,host_cmd,host_cmd_git,host_inspect,host_run,local_gate,opencode,proc_util,sandbox,wa_dispatch} -> nemo-core/{policy,git_cli,types,index,error,redact,audit}, nemo-gate/github
 nemo-gate/mcp/meta_graph -> nemo-core/error
 nemo-core/index -> nex0-kernels/simd
 nemo-compute/{binary,math,sim} -> nex0-kernels/simd
