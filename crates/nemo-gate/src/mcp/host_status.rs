@@ -1,7 +1,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! Telemetría de solo lectura del host vía `/sys` y `/proc` sin subprocesos ni `nvidia-smi`.
-//! Diseñada para no despertar la GPU NVIDIA desde D3cold (`runtime_status=suspended`).
+//! Auto-detecta topología DRM (`igpu_only` vs `hybrid_dgpu`) sin despertar GPU NVIDIA desde D3cold.
 
 use nemo_core::error::GateError;
 use serde::Serialize;
@@ -9,13 +9,15 @@ use serde_json::Value;
 use std::fs;
 use std::path::Path;
 
-/// Instantánea estructurada de salud del host (CPU, GPU D3cold, batería, RAM/zram y PSI).
+/// Instantánea estructurada de salud del host (CPU, GPU/DRM, batería, RAM/zram y PSI).
 #[derive(Debug, Clone, Serialize)]
 pub struct HostStatusSnapshot {
     pub uptime_secs: Option<u64>,
     pub loadavg: [Option<f64>; 3],
     pub cpu_temp_c: Option<f64>,
     pub asus_thermal_policy: Option<u8>,
+    pub gpu_topology: String,
+    pub dgpu_present: bool,
     pub gpu_runtime_status: Option<String>,
     pub gpu_power_control: Option<String>,
     pub gpu_audio_runtime_status: Option<String>,
@@ -36,7 +38,7 @@ pub struct HostStatusSnapshot {
 pub fn host_status_tool_schema() -> Value {
     serde_json::json!({
         "name": "host_status",
-        "description": "Telemetría de solo lectura del host Linux vía /sys y /proc (CPU, temperatura, GPU D3cold sin despertar, batería, RAM/zram y PSI)",
+        "description": "Telemetría de solo lectura del host Linux vía /sys y /proc (CPU, temperatura, GPU/DRM sin despertar, batería, RAM/zram y PSI)",
         "inputSchema": {
             "type": "object",
             "properties": {},
@@ -46,6 +48,10 @@ pub fn host_status_tool_schema() -> Value {
 }
 
 fn read_trimmed(path: &str) -> Option<String> {
+    fs::read_to_string(path).ok().map(|s| s.trim().to_string())
+}
+
+fn read_trimmed_path(path: &Path) -> Option<String> {
     fs::read_to_string(path).ok().map(|s| s.trim().to_string())
 }
 
@@ -137,6 +143,85 @@ fn read_battery() -> (Option<u8>, Option<String>, Option<u8>) {
     (None, None, None)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DrmGpuInfo {
+    topology: String,
+    dgpu_present: bool,
+    runtime_status: Option<String>,
+    power_control: Option<String>,
+    audio_runtime_status: Option<String>,
+    d3cold_ok: bool,
+}
+
+/// Auto-detecta tarjetas DRM (`card*`) sin despertar ninguna dGPU.
+/// Si no hay dGPU (ej. LENOVO 80SX Intel HD 520 iGPU-only), devuelve `igpu_only` y `d3cold_ok = true`.
+fn detect_drm_gpu(drm_root: &Path) -> DrmGpuInfo {
+    let mut dgpu_dev: Option<std::path::PathBuf> = None;
+    let mut igpu_dev: Option<std::path::PathBuf> = None;
+
+    if let Ok(entries) = fs::read_dir(drm_root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if !name_str.starts_with("card") || name_str.contains('-') {
+                continue;
+            }
+            let dev = entry.path().join("device");
+            let vendor = read_trimmed_path(&dev.join("vendor")).unwrap_or_default();
+            let boot_vga = read_trimmed_path(&dev.join("boot_vga")).unwrap_or_default();
+            // 0x10de = NVIDIA, 0x1002 = AMD dGPU (si no es boot_vga)
+            if vendor.eq_ignore_ascii_case("0x10de")
+                || (vendor.eq_ignore_ascii_case("0x1002") && boot_vga == "0")
+            {
+                dgpu_dev = Some(dev);
+            } else if !vendor.is_empty() && igpu_dev.is_none() {
+                igpu_dev = Some(dev);
+            }
+        }
+    }
+
+    if let Some(dev) = dgpu_dev {
+        let runtime_status = read_trimmed_path(&dev.join("power/runtime_status"));
+        let power_control = read_trimmed_path(&dev.join("power/control"));
+        // Funcion de audio hermana (.1) si el symlink PCI termina en .0
+        let audio_runtime_status = fs::canonicalize(&dev).ok().and_then(|canon| {
+            let s = canon.to_string_lossy();
+            s.strip_suffix(".0")
+                .map(|prefix| format!("{prefix}.1/power/runtime_status"))
+                .and_then(|p| read_trimmed(&p))
+        });
+        let d3cold_ok = runtime_status.as_deref() == Some("suspended");
+        DrmGpuInfo {
+            topology: "hybrid_dgpu".to_string(),
+            dgpu_present: true,
+            runtime_status,
+            power_control,
+            audio_runtime_status,
+            d3cold_ok,
+        }
+    } else if let Some(dev) = igpu_dev {
+        let runtime_status = read_trimmed_path(&dev.join("power/runtime_status"));
+        let power_control = read_trimmed_path(&dev.join("power/control"));
+        DrmGpuInfo {
+            topology: "igpu_only".to_string(),
+            dgpu_present: false,
+            runtime_status,
+            power_control,
+            audio_runtime_status: None,
+            d3cold_ok: true,
+        }
+    } else {
+        DrmGpuInfo {
+            topology: "igpu_only".to_string(),
+            dgpu_present: false,
+            runtime_status: None,
+            power_control: None,
+            audio_runtime_status: None,
+            d3cold_ok: true,
+        }
+    }
+}
+
 /// Recolecta la instantánea de salud del host sin ejecutar procesos externos.
 pub fn collect_host_status() -> HostStatusSnapshot {
     let uptime_secs = read_trimmed("/proc/uptime").and_then(|s| parse_uptime_secs(&s));
@@ -148,12 +233,7 @@ pub fn collect_host_status() -> HostStatusSnapshot {
         read_trimmed("/sys/devices/platform/asus-nb-wmi/throttle_thermal_policy")
             .and_then(|s| s.parse::<u8>().ok());
 
-    let gpu_runtime_status =
-        read_trimmed("/sys/bus/pci/devices/0000:01:00.0/power/runtime_status");
-    let gpu_power_control = read_trimmed("/sys/bus/pci/devices/0000:01:00.0/power/control");
-    let gpu_audio_runtime_status =
-        read_trimmed("/sys/bus/pci/devices/0000:01:00.1/power/runtime_status");
-    let gpu_d3cold_ok = gpu_runtime_status.as_deref() == Some("suspended");
+    let drm = detect_drm_gpu(Path::new("/sys/class/drm"));
 
     let (battery_capacity_pct, battery_status, battery_charge_threshold_pct) = read_battery();
 
@@ -179,10 +259,12 @@ pub fn collect_host_status() -> HostStatusSnapshot {
         loadavg,
         cpu_temp_c,
         asus_thermal_policy,
-        gpu_runtime_status,
-        gpu_power_control,
-        gpu_audio_runtime_status,
-        gpu_d3cold_ok,
+        gpu_topology: drm.topology,
+        dgpu_present: drm.dgpu_present,
+        gpu_runtime_status: drm.runtime_status,
+        gpu_power_control: drm.power_control,
+        gpu_audio_runtime_status: drm.audio_runtime_status,
+        gpu_d3cold_ok: drm.d3cold_ok,
         battery_capacity_pct,
         battery_status,
         battery_charge_threshold_pct,
@@ -220,6 +302,26 @@ mod tests {
         let la = parse_loadavg("0.42 0.31 0.20 1/512 9876");
         assert_eq!(la, [Some(0.42), Some(0.31), Some(0.20)]);
         assert_eq!(parse_uptime_secs("3661.42 12000.00"), Some(3661));
+    }
+
+    #[test]
+    fn detect_drm_igpu_only_sets_d3cold_ok_true() {
+        let dir = std::env::temp_dir().join("nemo_drm_igpu_test");
+        let _ = fs::remove_dir_all(&dir);
+        let dev = dir.join("card0/device");
+        let pwr = dev.join("power");
+        assert!(fs::create_dir_all(&pwr).is_ok());
+        assert!(fs::write(dev.join("vendor"), "0x8086\n").is_ok());
+        assert!(fs::write(dev.join("boot_vga"), "1\n").is_ok());
+        assert!(fs::write(pwr.join("runtime_status"), "active\n").is_ok());
+        assert!(fs::write(pwr.join("control"), "auto\n").is_ok());
+
+        let info = detect_drm_gpu(&dir);
+        assert_eq!(info.topology, "igpu_only");
+        assert!(!info.dgpu_present);
+        assert!(info.d3cold_ok);
+        assert_eq!(info.runtime_status.as_deref(), Some("active"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

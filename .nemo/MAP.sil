@@ -6,13 +6,15 @@ crates = nemo-core, nemo-gate, nex0-kernels, nemo-compute
 target_silicon = lto=thin, target-cpu=native
 
 @domains
-# domain: core-engine (politica, tipos, git cli, indice SIMD)
-crates/nemo-core/src/lib.rs | crate root y re-exports del nucleo | Policy, RepoIndex, GateError, git_cli
+# domain: core-engine (politica, tipos, git cli, indice SIMD, redaccion, auditoria WAL)
+crates/nemo-core/src/lib.rs | crate root y re-exports del nucleo | Policy, RepoIndex, GateError, git_cli, redact, audit
 crates/nemo-core/src/error.rs | errores tipados con codigos E_* | GateError, GateError::code
 crates/nemo-core/src/types.rs | tipos de dominio y mascaras de puertas | RepoSlug, PrNumber, Sha40, GateMask, AuditSnapshot, Verdict
 crates/nemo-core/src/policy.rs | motor de politica per-repo, read_only, forbidden, allowed_env, path safety | Policy, RepoStatus, is_forbidden_env_var, check_writable, resolve_safe_path, check_forbidden, check_domains, check_limits
 crates/nemo-core/src/git_cli.rs | wrappers git sin shell, parser porcelain v2 y numstat | local_sync_state, parse_porcelain_v2_paths, parse_numstat, count_untracked_text_lines, resolve_diff_stat
 crates/nemo-core/src/index.rs | indice invertido en memoria con aceleracion SIMD | RepoIndex, RepoIndex::build, RepoIndex::search
+crates/nemo-core/src/redact.rs | motor unico de redaccion determinista de secretos O(n) y streaming | redact_text, redact_json_value, StreamingRedactor
+crates/nemo-core/src/audit.rs | WAL append-only audit.jsonl 0600 con cadena SHA-256 y rotacion 10MiB | AuditLogger, AuditEvent, AuditInput
 
 # domain: silicon-kernels (primitivas SIMD)
 crates/nex0-kernels/src/lib.rs | crate root de kernels nativos | simd, ComputeBackend, should_use_gpu
@@ -30,7 +32,7 @@ crates/nemo-compute/src/mcp.rs | schemas JSON y despachador MCP de las 4 tools c
 
 # domain: mcp-gateway (transporte HTTP/stdio, OAuth, GitHub, repo ops)
 crates/nemo-gate/src/lib.rs | crate root de nemo-gate | github, http, mcp, mcp_tools, oauth, repo_ops
-crates/nemo-gate/src/main.rs | entrypoint CLI/daemon (stdio y HTTP :8788) | main
+crates/nemo-gate/src/main.rs | entrypoint CLI/daemon (stdio y HTTP :8788, worker_threads=2) | main
 crates/nemo-gate/src/http.rs | servidor Axum HTTP/SSE, auth Bearer/OAuth y CORS | build_router, mcp_post, health
 crates/nemo-gate/src/oauth.rs | flujo OAuth 2.1 + PKCE para clientes MCP remotos | OAuthState, authorize, token
 crates/nemo-gate/src/github.rs | cliente HTTP/2 GitHub (PRs, checks, tree, search, merge) | GitHubClient, inspect_pr, ci_is_green, post_review, merge_pr
@@ -42,19 +44,22 @@ crates/nemo-gate/src/mcp/mod.rs | AppState, router JSON-RPC 2.0, cache policy/in
 crates/nemo-gate/src/mcp/schema.rs | envoltorios JSON-RPC 2.0 y normalizador JSON Schema | JsonRpcResponse, JsonRpcError, to_value, normalize_json_schema
 crates/nemo-gate/src/mcp/gates.rs | handlers de politica, auditoria, PR gates, veredicto y merge | tool_repo_status, tool_lock_scope, tool_run_gates, tool_audit_snapshot, tool_diff_symbol, tool_submit_verdict, tool_merge_pr
 crates/nemo-gate/src/mcp/fs_tools.rs | handlers de arbol, lectura, listado, busqueda, sync y MAP.sil | tool_repo_tree, tool_file_read, tool_repos_list, tool_repo_search, tool_repo_sync_diff, tool_read_ai_map
-crates/nemo-gate/src/mcp/cli_ctl.rs | ejecutor controlado sin shell para CLIs del host con redaccion y env_clear | cli_ctl_tool_schema, handle_cli_ctl
-crates/nemo-gate/src/mcp/host_cmd.rs | ejecutor de comandos controlados del host sin shell con allowlist cerrada | host_cmd_tool_schema, handle_host_cmd, HostCmdAction
-crates/nemo-gate/src/mcp/host_status.rs | telemetria de solo lectura del host via /sys y /proc sin despertar GPU | host_status_tool_schema, collect_host_status, handle_host_status
+crates/nemo-gate/src/mcp/cli_ctl.rs | ejecutor controlado sin shell para CLIs del host con RingBuffer, redaccion y env_clear | cli_ctl_tool_schema, handle_cli_ctl
+crates/nemo-gate/src/mcp/host_cmd.rs | ejecutor de comandos controlados del host sin shell con RingBuffer y allowlist cerrada | host_cmd_tool_schema, handle_host_cmd, HostCmdAction
+crates/nemo-gate/src/mcp/host_status.rs | telemetria de solo lectura del host via /sys y /proc con auto-deteccion DRM iGPU/dGPU | host_status_tool_schema, collect_host_status, handle_host_status
+crates/nemo-gate/src/mcp/local_gate.rs | puertas locales cargo en bwrap y persistencia CAS .nemo/STATE.sil | tool_run_local_gate, tool_ctx_resume, tool_ctx_checkpoint, validate_argv
 crates/nemo-gate/src/mcp/meta_graph.rs | auditoria de solo lectura Meta Graph API y WABA sin exponer secretos | meta_graph_tool_schema, handle_meta_graph, MetaGraphAction
-crates/nemo-gate/src/mcp/opencode.rs | puertas locales cargo, dispatch OpenCode y agy, bwrap, cancelacion PGID y auditoria delta | tool_run_local_gate, tool_dispatch_opencode, tool_dispatch_agy, tool_opencode_job_status, tool_opencode_job_cancel, audit_git_changes
+crates/nemo-gate/src/mcp/opencode.rs | orquestador dispatch OpenCode y agy, cancelacion PGID, LRU y auditoria delta WAL | tool_dispatch_opencode, tool_dispatch_agy, tool_opencode_job_status, tool_opencode_job_cancel
+crates/nemo-gate/src/mcp/proc_util.rs | ejecutor acotado RingBuffer 128K/64K, proyeccion 16K y heavy_proc_sem=2 | RingBuffer, project_mcp_output, heavy_proc_semaphore, run_bounded, run_bounded_with_stdin
+crates/nemo-gate/src/mcp/sandbox.rs | sandbox bwrap fail-closed, env_clear, comandos opencode/agy/gate y PGID | build_opencode_command, build_agy_command, build_gate_command, run_child_bounded, send_pgid_signal
 crates/nemo-gate/src/mcp/wa_dispatch.rs | puente MCP loopback hacia wa-silicio para lectura, envio y programacion WhatsApp | wa_dispatch_tool_schema, handle_wa_dispatch
 crates/nemo-gate/src/mcp/tests.rs | bateria de tests unitarios e integrados de handlers MCP | es_bearer_scheme
 
 @edges
 nemo-gate/main -> nemo-gate/http, nemo-gate/mcp/mod, nemo-gate/github
 nemo-gate/http -> nemo-gate/mcp/mod, nemo-gate/oauth
-nemo-gate/mcp/mod -> nemo-gate/mcp/{schema,gates,fs_tools,cli_ctl,host_cmd,host_status,meta_graph,opencode,wa_dispatch}, nemo-gate/mcp_tools, nemo-gate/repo_ops, nemo-compute/mcp
-nemo-gate/mcp/{gates,fs_tools,cli_ctl,host_cmd,opencode,wa_dispatch} -> nemo-core/{policy,git_cli,types,index,error}, nemo-gate/github
+nemo-gate/mcp/mod -> nemo-gate/mcp/{schema,gates,fs_tools,cli_ctl,host_cmd,host_status,local_gate,meta_graph,opencode,proc_util,sandbox,wa_dispatch}, nemo-gate/mcp_tools, nemo-gate/repo_ops, nemo-compute/mcp
+nemo-gate/mcp/{gates,fs_tools,cli_ctl,host_cmd,local_gate,opencode,proc_util,sandbox,wa_dispatch} -> nemo-core/{policy,git_cli,types,index,error,redact,audit}, nemo-gate/github
 nemo-gate/mcp/meta_graph -> nemo-core/error
 nemo-core/index -> nex0-kernels/simd
 nemo-compute/{binary,math,sim} -> nex0-kernels/simd

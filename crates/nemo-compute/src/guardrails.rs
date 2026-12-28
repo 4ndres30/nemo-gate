@@ -1,9 +1,9 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! Guardrails obligatorios de `nemo-compute`:
-//! - RAYON2: pool dedicado de 2 hilos (LazyLock) para host 4C/8T.
+//! - RAYON2: pool dedicado de 2 hilos (LazyLock) para host LENOVO 80SX 2C/4T.
 //! - RAM: tope 128 MiB por operación (`E_COMPUTE_RAM_LIMIT`).
-//! - VRAM: tope 3.2 GiB (`VRAM_LIMIT_BYTES`) para GTX 1650 Mobile 4 GiB.
+//! - VRAM: tope 3.2 GiB (`VRAM_LIMIT_BYTES`) reservado si existe dGPU (iGPU-only en LENOVO 80SX).
 //! - NOSHELL: enum de operaciones estricto; cero `std::process::Command`.
 //! - TIMEOUT: `timeout_ms` (default 5000, max 30000) + `AtomicBool` cooperativo.
 //! - PIIGATE: detección genérica de correos electrónicos y secretos en logs.
@@ -42,7 +42,7 @@ impl From<nex0_kernels::ComputeBackend> for BackendUsed {
     }
 }
 
-/// Pool RAYON2 dedicado: exactamente 2 hilos para no saturar el host (4C/8T).
+/// Pool RAYON2 dedicado: exactamente 2 hilos para no saturar el host (LENOVO 80SX 2C/4T).
 static COMPUTE_POOL: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
     #[allow(clippy::expect_used)]
     let pool = rayon::ThreadPoolBuilder::new()

@@ -10,7 +10,6 @@ use nemo_core::types::RepoSlug;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
 
@@ -19,8 +18,6 @@ const MIN_TIMEOUT_SECS: u64 = 5;
 const MAX_TIMEOUT_SECS: u64 = 120;
 const MAX_ARGS: usize = 32;
 const MAX_ARG_LEN: usize = 512;
-const HEAD_BYTES: usize = 4_096;
-const TAIL_BYTES: usize = 12_288;
 
 const BLOCKED_VERBS: &[&str] = &[
     "delete",
@@ -254,97 +251,9 @@ fn validate_args(args: &[String]) -> Result<(), GateError> {
     Ok(())
 }
 
-fn is_token_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
-}
-
-fn redact_prefix(text: &str, prefix: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(idx) = rest.find(prefix) {
-        out.push_str(&rest[..idx]);
-        let after = &rest[idx..];
-        let mut end = prefix.len();
-        let bytes = after.as_bytes();
-        while end < bytes.len() && is_token_char(bytes[end]) {
-            end += 1;
-        }
-        if end > prefix.len() + 6 {
-            out.push_str("[REDACTED]");
-        } else {
-            out.push_str(&after[..end]);
-        }
-        rest = &after[end..];
-    }
-    out.push_str(rest);
-    out
-}
-
-fn redact_bearer(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(idx) = rest.find("Bearer ") {
-        out.push_str(&rest[..idx]);
-        out.push_str("Bearer ");
-        let after = &rest[idx + 7..];
-        let bytes = after.as_bytes();
-        let mut end = 0;
-        while end < bytes.len() && is_token_char(bytes[end]) {
-            end += 1;
-        }
-        if end > 6 {
-            out.push_str("[REDACTED]");
-        } else {
-            out.push_str(&after[..end]);
-        }
-        rest = &after[end..];
-    }
-    out.push_str(rest);
-    out
-}
-
+#[cfg(test)]
 fn redact_secrets(input: &str) -> String {
-    const PREFIXES: &[&str] = &[
-        "sbp_",
-        "eyJhbGci",
-        "ghp_",
-        "gho_",
-        "github_pat_",
-        "EAA",
-        "nvapi-",
-        "sk-",
-        "AKIA",
-        "ya29.",
-    ];
-    let mut cur = redact_bearer(input);
-    for &prefix in PREFIXES {
-        if cur.contains(prefix) {
-            cur = redact_prefix(&cur, prefix);
-        }
-    }
-    cur
-}
-
-fn compress_head_tail(raw: &str) -> (String, bool) {
-    if raw.len() <= HEAD_BYTES + TAIL_BYTES {
-        return (raw.to_string(), false);
-    }
-    let mut head_end = HEAD_BYTES;
-    while head_end > 0 && !raw.is_char_boundary(head_end) {
-        head_end -= 1;
-    }
-    let mut tail_start = raw.len().saturating_sub(TAIL_BYTES);
-    while tail_start < raw.len() && !raw.is_char_boundary(tail_start) {
-        tail_start += 1;
-    }
-    let omitted = tail_start.saturating_sub(head_end);
-    let out = format!(
-        "{}\n... [omitidos {} bytes] ...\n{}",
-        &raw[..head_end],
-        omitted,
-        &raw[tail_start..]
-    );
-    (out, true)
+    nemo_core::redact::redact_text(input).into_owned()
 }
 
 fn resolve_repo_cwd(state: &AppState, repo_opt: Option<&str>) -> Result<Option<PathBuf>, GateError> {
@@ -413,40 +322,28 @@ pub async fn handle_cli_ctl(state: &AppState, params: Value) -> Result<Value, Ga
         }
     }
     cmd.args(&p.args)
-        .env("PATH", build_child_path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .env("PATH", build_child_path());
     if let Some(dir) = cwd.as_deref() {
         cmd.current_dir(dir);
     }
 
-    let child = cmd
-        .spawn()
-        .map_err(|e| GateError::GitExec(format!("no se pudo ejecutar {bin_name}: {e}")))?;
-
-    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
-        .await
-        .map_err(|_| {
-            GateError::GitExec(format!("{bin_name} excedio timeout de {timeout_secs}s"))
-        })?
-        .map_err(|e| GateError::GitExec(format!("error esperando salida de {bin_name}: {e}")))?;
-
-    let code = output.status.code().unwrap_or(-1);
-    let raw_out = redact_secrets(&String::from_utf8_lossy(&output.stdout));
-    let raw_err = redact_secrets(&String::from_utf8_lossy(&output.stderr));
-    let (stdout, t1) = compress_head_tail(&raw_out);
-    let (stderr, t2) = compress_head_tail(&raw_err);
+    let out = super::proc_util::run_bounded(
+        cmd,
+        Duration::from_secs(timeout_secs),
+        super::proc_util::DEFAULT_STDOUT_CAP,
+        super::proc_util::DEFAULT_STDERR_CAP,
+        false,
+    )
+    .await?;
 
     let res = CliCtlResult {
         cli: bin_name,
         bin_path: bin_path.to_string_lossy().into_owned(),
-        ok: code == 0,
-        exit_code: code,
-        stdout,
-        stderr,
-        truncated: t1 || t2,
+        ok: out.exit_code == 0,
+        exit_code: out.exit_code,
+        stdout: out.stdout,
+        stderr: out.stderr,
+        truncated: out.truncated,
     };
 
     serde_json::to_value(res)

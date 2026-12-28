@@ -9,9 +9,12 @@ mod fs_tools;
 mod gates;
 mod host_cmd;
 mod host_status;
+mod local_gate;
 mod meta_graph;
 mod wa_dispatch;
 mod opencode;
+pub(crate) mod proc_util;
+mod sandbox;
 mod schema;
 #[cfg(test)]
 mod tests;

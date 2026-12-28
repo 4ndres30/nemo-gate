@@ -12,12 +12,9 @@ use serde_json::Value;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 const CMD_TIMEOUT_SECS: u64 = 30;
-const HEAD_BYTES: usize = 4_096;
-const TAIL_BYTES: usize = 12_288;
 const MAX_PATCH_BYTES: usize = 262_144;
 const ALLOWED_USER_UNITS: &[&str] = &[
     "nemo-gate",
@@ -212,28 +209,6 @@ fn extract_patch_paths(patch: &str) -> Result<Vec<String>, GateError> {
     Ok(paths)
 }
 
-fn compress_head_tail(raw: &str) -> (String, bool) {
-    if raw.len() <= HEAD_BYTES + TAIL_BYTES {
-        return (raw.to_string(), false);
-    }
-    let mut head_end = HEAD_BYTES;
-    while head_end > 0 && !raw.is_char_boundary(head_end) {
-        head_end -= 1;
-    }
-    let mut tail_start = raw.len().saturating_sub(TAIL_BYTES);
-    while tail_start < raw.len() && !raw.is_char_boundary(tail_start) {
-        tail_start += 1;
-    }
-    let omitted = tail_start.saturating_sub(head_end);
-    let out = format!(
-        "{}\n... [omitidos {} bytes] ...\n{}",
-        &raw[..head_end],
-        omitted,
-        &raw[tail_start..]
-    );
-    (out, true)
-}
-
 async fn run_argv(
     bin: &str,
     args: &[String],
@@ -241,46 +216,20 @@ async fn run_argv(
     stdin_payload: Option<&[u8]>,
 ) -> Result<(i32, String, String, bool), GateError> {
     let mut cmd = Command::new(bin);
-    cmd.args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    cmd.args(args);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    if stdin_payload.is_some() {
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
-    }
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| GateError::GitExec(format!("no se pudo ejecutar {bin}: {e}")))?;
-
-    if let Some(payload) = stdin_payload {
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(payload)
-                .await
-                .map_err(|e| GateError::GitExec(format!("error escribiendo stdin a {bin}: {e}")))?;
-        }
-    }
-
-    let output = tokio::time::timeout(
+    let out = super::proc_util::run_bounded_with_stdin(
+        cmd,
+        stdin_payload,
         Duration::from_secs(CMD_TIMEOUT_SECS),
-        child.wait_with_output(),
+        super::proc_util::DEFAULT_STDOUT_CAP,
+        super::proc_util::DEFAULT_STDERR_CAP,
+        false,
     )
-    .await
-    .map_err(|_| GateError::GitExec(format!("{bin} excedio timeout de {CMD_TIMEOUT_SECS}s")))?
-    .map_err(|e| GateError::GitExec(format!("error esperando salida de {bin}: {e}")))?;
-
-    let code = output.status.code().unwrap_or(-1);
-    let raw_out = String::from_utf8_lossy(&output.stdout);
-    let raw_err = String::from_utf8_lossy(&output.stderr);
-    let (stdout, t1) = compress_head_tail(&raw_out);
-    let (stderr, t2) = compress_head_tail(&raw_err);
-    Ok((code, stdout, stderr, t1 || t2))
+    .await?;
+    Ok((out.exit_code, out.stdout, out.stderr, out.truncated))
 }
 
 fn resolve_writable_repo(
@@ -593,12 +542,15 @@ mod tests {
     #[test]
     fn head_tail_compressor_truncates_large_output() {
         let small = "ok";
-        assert_eq!(compress_head_tail(small), ("ok".to_string(), false));
+        assert_eq!(
+            super::super::proc_util::project_mcp_output(small, super::super::proc_util::MCP_PROJECTION_MAX),
+            ("ok".to_string(), false)
+        );
 
         let big = "a".repeat(25_000);
-        let (out, trunc) = compress_head_tail(&big);
+        let (out, trunc) = super::super::proc_util::project_mcp_output(&big, super::super::proc_util::MCP_PROJECTION_MAX);
         assert!(trunc);
-        assert!(out.contains("omitidos"));
+        assert!(out.contains("TRUNCATED"));
     }
 
     #[test]

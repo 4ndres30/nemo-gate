@@ -81,7 +81,7 @@ async fn run_stdio(state: Arc<AppState>) -> Result<(), GateError> {
     Ok(())
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<(), GateError> {
     let github = GitHubClient::new().ok();
     let state = Arc::new(AppState::new(github.map(Arc::new))?);

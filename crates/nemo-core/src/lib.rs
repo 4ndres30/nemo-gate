@@ -2,10 +2,12 @@
 
 //! Núcleo de políticas y tipos del gate `nemo-gate`.
 
+pub mod audit;
 pub mod error;
 pub mod git_cli;
 pub mod index;
 pub mod policy;
+pub mod redact;
 pub mod types;
 
 pub use error::GateError;

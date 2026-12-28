@@ -17,7 +17,7 @@ Regla global: `#![deny(warnings, clippy::unwrap_used, clippy::expect_used, clipp
   - `RepoSlug` case-insensitive + rechazo de colisiones en `Policy::load_from_text`, `CachedPolicy` compilada `Arc<Policy>` con fallback LKG en RAM + `.policy.yaml.bak`, pre-validación atómica en `create_repo`, y bloqueo `E_POLICY_DIRECT_WRITE_FORBIDDEN` en `file_write`.
   - Parches P0 cerrados: `--tmpfs $HOME` + binds selectivos en `build_gate_command`, eliminación de `$XDG_RUNTIME_DIR/bus` en `build_agy_command`, y `env_clear()` en `cli_ctl`.
   - Higiene cerrada: `start-tunnel.sh` (`:8788`), `.gitignore` (`.wrangler/`), `.nemo/MAP.sil` (`cli_ctl.rs`, `wa_dispatch.rs`).
-- [ ] **L1 — Núcleo de Seguridad, Redacción, WAL y Hardware LENOVO 80SX**
+- [x] **L1 — Núcleo de Seguridad, Redacción, WAL y Hardware LENOVO 80SX**
   - Crear `nemo_core::redact`, `nemo_core::audit` (`audit.jsonl` WAL rotado 10 MiB, `0600`), `mcp/proc_util.rs` (`RingBuffer` 128K/64K + proyección 16K + `heavy_proc_sem=2`).
   - Dividir `opencode.rs` en `mcp/sandbox.rs`, `mcp/local_gate.rs` y `mcp/opencode.rs` (`<= 500 LOC`).
   - Hardware-tuning LENOVO 80SX: auto-detección DRM iGPU/dGPU en `host_status.rs`, `worker_threads=2` en `main.rs`, `jobs=2` en `.cargo/config.toml`, actualizar `nemo-compute/src/guardrails.rs`.
