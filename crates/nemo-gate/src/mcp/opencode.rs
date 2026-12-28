@@ -435,15 +435,6 @@ fn build_agy_command(
     } else {
         apply_safe_env(&mut b, extra_allowed, Some(&eph_str));
     }
-    if let Ok(xdg_runtime) = env::var("XDG_RUNTIME_DIR") {
-        let bus_path = PathBuf::from(&xdg_runtime).join("bus");
-        if bus_path.exists() {
-            let bus_str = bus_path.to_string_lossy().to_string();
-            b.args(["--ro-bind", &bus_str, &bus_str]);
-            b.env("XDG_RUNTIME_DIR", &xdg_runtime);
-            if let Ok(dbus_addr) = env::var("DBUS_SESSION_BUS_ADDRESS") { b.env("DBUS_SESSION_BUS_ADDRESS", dbus_addr); }
-        }
-    }
     b.env("RUSTC_WRAPPER", "");
     b.env_remove("SCCACHE_DIR");
     b.env_remove("SCCACHE_CACHE_SIZE");
@@ -526,6 +517,9 @@ fn build_gate_command(
         "--new-session",
     ]);
 
+    if let Ok(home) = env::var("HOME") {
+        b.args(["--tmpfs", &home]);
+    }
     if let Some(parent) = repo_path.parent() {
         let parent_str = parent.to_string_lossy();
         b.args(["--tmpfs", parent_str.as_ref()]);
@@ -538,6 +532,11 @@ fn build_gate_command(
         if cargo_dir.is_dir() {
             let s = cargo_dir.to_string_lossy().to_string();
             b.args(["--bind", &s, &s]);
+        }
+        let rustup_dir = home_path.join(".rustup");
+        if rustup_dir.is_dir() {
+            let s = rustup_dir.to_string_lossy().to_string();
+            b.args(["--ro-bind", &s, &s]);
         }
     }
     let sccache_bin = resolve_host_cargo_bin("sccache");

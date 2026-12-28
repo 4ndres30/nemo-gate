@@ -406,6 +406,12 @@ pub async fn handle_cli_ctl(state: &AppState, params: Value) -> Result<Value, Ga
         .clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS);
 
     let mut cmd = Command::new(&bin_path);
+    cmd.env_clear();
+    for key in ["HOME", "USER", "LANG", "LC_ALL", "TERM", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR"] {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
     cmd.args(&p.args)
         .env("PATH", build_child_path())
         .stdin(Stdio::null())

@@ -13,10 +13,10 @@ Regla global: `#![deny(warnings, clippy::unwrap_used, clippy::expect_used, clipp
 
 ## Fase 2 — Plan Maestro de Control Total (L0 → L6)
 
-- [ ] **L0 — Anti-Autobloqueo, Higiene y Parches P0**
-  - Implementar `RepoSlug` case-insensitive + `PolicyStore` con LKG en RAM + `.policy.yaml.bak`, bloquear `file_write` sobre `policy.yaml`, y restaurar limpiamente los repos intencionales (`Web-IA-Studio`, `Web-IA-studio-2`, `terapeutas-austral-app-V2.0` ARCHIVED) sin solapamiento.
-  - Tapar 3 huecos P0: ocultar `$HOME` en `bwrap` (`opencode.rs:498-575`), eliminar montaje `$XDG_RUNTIME_DIR/bus` (`opencode.rs:438-446`), añadir `env_clear()` en `cli_ctl.rs:408-418`.
-  - Higiene: `start-tunnel.sh:13,29` (`:8787` -> `:8788`), `.gitignore` (`.wrangler/`), `.nemo/MAP.sil` (`cli_ctl.rs`, `wa_dispatch.rs`).
+- [x] **L0 — Anti-Autobloqueo, Higiene y Parches P0**
+  - `RepoSlug` case-insensitive + rechazo de colisiones en `Policy::load_from_text`, `CachedPolicy` compilada `Arc<Policy>` con fallback LKG en RAM + `.policy.yaml.bak`, pre-validación atómica en `create_repo`, y bloqueo `E_POLICY_DIRECT_WRITE_FORBIDDEN` en `file_write`.
+  - Parches P0 cerrados: `--tmpfs $HOME` + binds selectivos en `build_gate_command`, eliminación de `$XDG_RUNTIME_DIR/bus` en `build_agy_command`, y `env_clear()` en `cli_ctl`.
+  - Higiene cerrada: `start-tunnel.sh` (`:8788`), `.gitignore` (`.wrangler/`), `.nemo/MAP.sil` (`cli_ctl.rs`, `wa_dispatch.rs`).
 - [ ] **L1 — Núcleo de Seguridad, Redacción, WAL y Hardware LENOVO 80SX**
   - Crear `nemo_core::redact`, `nemo_core::audit` (`audit.jsonl` WAL rotado 10 MiB, `0600`), `mcp/proc_util.rs` (`RingBuffer` 128K/64K + proyección 16K + `heavy_proc_sem=2`).
   - Dividir `opencode.rs` en `mcp/sandbox.rs`, `mcp/local_gate.rs` y `mcp/opencode.rs` (`<= 500 LOC`).

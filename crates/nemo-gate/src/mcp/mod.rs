@@ -81,7 +81,7 @@ pub(crate) fn normalize_slug(repo: &str) -> String {
 /// el cache cuando el fichero cambia.
 #[derive(Clone)]
 pub struct CachedPolicy {
-    text: String,
+    policy: Arc<Policy>,
     mtime: std::time::SystemTime,
     len: u64,
 }
@@ -304,36 +304,61 @@ impl AppState {
     }
 
     pub(crate) fn load_policy(&self) -> Result<Policy, GateError> {
-        let metadata = std::fs::metadata(POLICY_PATH).map_err(|error| {
-            GateError::PolicyDenied(format!("no se pudo leer {POLICY_PATH}: {error}"))
-        })?;
-        let mtime = metadata.modified().map_err(|error| {
-            GateError::PolicyDenied(format!("no se pudo leer mtime de {POLICY_PATH}: {error}"))
-        })?;
-        let len = metadata.len();
+        self.load_policy_from_path(Path::new(POLICY_PATH))
+    }
 
-        let cached_text = self
+    pub(crate) fn load_policy_from_path(&self, path: &Path) -> Result<Policy, GateError> {
+        let cache_key = path.to_string_lossy().to_string();
+        let lkg = self
             .policy_cache
-            .get(POLICY_PATH)
-            .filter(|cached| cached.mtime == mtime && cached.len == len)
-            .map(|cached| cached.text.clone());
-        let text = if let Some(text) = cached_text {
-            text
-        } else {
-            let text = std::fs::read_to_string(POLICY_PATH).map_err(|error| {
-                GateError::PolicyDenied(format!("no se pudo leer {POLICY_PATH}: {error}"))
-            })?;
-            self.policy_cache.insert(
-                POLICY_PATH.to_string(),
-                CachedPolicy {
-                    text: text.clone(),
-                    mtime,
-                    len,
-                },
-            );
-            text
+            .get(&cache_key)
+            .map(|cached| (Arc::clone(&cached.policy), cached.mtime, cached.len));
+        let metadata = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(error) => {
+                if let Some((policy, _, _)) = lkg {
+                    eprintln!("[policy] error metadata {}: {error}; usando LKG", path.display());
+                    return Ok((*policy).clone());
+                }
+                let err = GateError::PolicyDenied(format!("no se pudo leer {}: {error}", path.display()));
+                return self.load_policy_backup(path, &cache_key, err);
+            }
         };
-        Policy::load_from_text(&text)
+        let mtime = metadata.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        let len = metadata.len();
+        if let Some((policy, cached_mtime, cached_len)) = &lkg {
+            if *cached_mtime == mtime && *cached_len == len {
+                return Ok((**policy).clone());
+            }
+        }
+        let parsed = std::fs::read_to_string(path)
+            .map_err(|e| GateError::PolicyDenied(format!("no se pudo leer {}: {e}", path.display())))
+            .and_then(|text| Policy::load_from_text(&text));
+        match parsed {
+            Ok(policy) => {
+                self.policy_cache.insert(cache_key, CachedPolicy { policy: Arc::new(policy.clone()), mtime, len });
+                Ok(policy)
+            }
+            Err(err) => {
+                if let Some((policy, _, _)) = lkg {
+                    eprintln!("[policy] error recargando {} ({err}); usando LKG", path.display());
+                    return Ok((*policy).clone());
+                }
+                self.load_policy_backup(path, &cache_key, err)
+            }
+        }
+    }
+
+    fn load_policy_backup(&self, path: &Path, cache_key: &str, orig_err: GateError) -> Result<Policy, GateError> {
+        let bak = path.with_file_name(".policy.yaml.bak");
+        if let Ok(text) = std::fs::read_to_string(&bak) {
+            if let Ok(policy) = Policy::load_from_text(&text) {
+                eprintln!("[policy] usando respaldo {} tras fallo ({orig_err})", bak.display());
+                self.policy_cache.insert(cache_key.to_string(), CachedPolicy { policy: Arc::new(policy.clone()), mtime: std::time::SystemTime::UNIX_EPOCH, len: 0 });
+                return Ok(policy);
+            }
+        }
+        Err(orig_err)
     }
 
     /// Obtiene el indice desde el cache caliente o lo construye y lo guarda.

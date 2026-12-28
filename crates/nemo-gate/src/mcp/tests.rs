@@ -631,3 +631,37 @@ async fn ctx_checkpoint_rechaza_cas_mismatch() -> Result<(), GateError> {
     assert_eq!(err.code(), "E_STATE_CAS");
     Ok(())
 }
+
+#[tokio::test]
+async fn file_write_bloquea_policy_yaml_directo() -> Result<(), GateError> {
+    let state = AppState::new(None)?;
+    let res = crate::repo_ops::file_write(
+        &state,
+        json!({ "repo": "4ndres30/nemo-gate", "path": "policy.yaml", "content": "version: 1\n" }),
+    )
+    .await;
+    let err = match res {
+        Err(e) => e,
+        Ok(_) => unreachable!("esperaba E_POLICY_DIRECT_WRITE_FORBIDDEN"),
+    };
+    assert_eq!(err.code(), "E_POLICY_DIRECT_WRITE_FORBIDDEN");
+    Ok(())
+}
+
+#[test]
+fn policy_cache_usa_lkg_si_archivo_se_corrompe() -> Result<(), GateError> {
+    let state = AppState::new(None)?;
+    let dir = std::env::temp_dir().join(format!("nemo-lkg-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let p = dir.join("policy.yaml");
+    let valid = "version: 1\nallowed_repos:\n  - name: \"4ndres30/demo\"\n    auto_merge: false\nauto_merge_limits:\n  max_lines: 10\n  max_files: 2\n  allowed_branch_prefixes: []\nforbidden_paths: []\n";
+    assert!(std::fs::write(&p, valid).is_ok());
+    let first = state.load_policy_from_path(&p)?;
+    let slug = nemo_core::types::RepoSlug::new("4ndres30/demo")?;
+    assert!(first.validate_repo(&slug).is_ok());
+    assert!(std::fs::write(&p, ":::corrupted_yaml:::").is_ok());
+    let second = state.load_policy_from_path(&p)?;
+    assert!(second.validate_repo(&slug).is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

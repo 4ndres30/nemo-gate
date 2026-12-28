@@ -171,6 +171,7 @@ impl Policy {
         };
 
         let mut allowed_repos = HashMap::new();
+        let mut seen_slugs: HashMap<String, String> = HashMap::new();
         let mut seen_paths: Vec<(String, PathBuf)> = Vec::new();
 
         for entry in &raw.allowed_repos {
@@ -181,6 +182,13 @@ impl Policy {
                 ))
             })?;
 
+            let canonical_slug = slug.as_str().to_ascii_lowercase();
+            if let Some(prev) = seen_slugs.insert(canonical_slug, slug.as_str().to_string()) {
+                return Err(GateError::PolicyDenied(format!(
+                    "slug duplicado (case-insensitive) entre '{prev}' y '{}'",
+                    slug.as_str()
+                )));
+            }
             let sealed = entry.status != RepoStatus::Active;
             if sealed && entry.auto_merge {
                 return Err(GateError::PolicyDenied(format!(
@@ -262,9 +270,18 @@ impl Policy {
         })
     }
 
+    fn repo_policy(&self, slug: &RepoSlug) -> Option<&RepoPolicy> {
+        self.allowed_repos.get(slug.as_str()).or_else(|| {
+            self.allowed_repos
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(slug.as_str()))
+                .map(|(_, v)| v)
+        })
+    }
+
     /// Valida que el repositorio este en la lista de permitidos.
     pub fn validate_repo(&self, slug: &RepoSlug) -> Result<(), GateError> {
-        if !self.allowed_repos.contains_key(slug.as_str()) {
+        if self.repo_policy(slug).is_none() {
             return Err(GateError::PolicyDenied(format!(
                 "repositorio no permitido: {}",
                 slug.as_str()
@@ -275,7 +292,7 @@ impl Policy {
 
     /// Valida que el repositorio sea escribible (no read_only y status == Active).
     pub fn check_writable(&self, slug: &RepoSlug) -> Result<(), GateError> {
-        let Some(rp) = self.allowed_repos.get(slug.as_str()) else {
+        let Some(rp) = self.repo_policy(slug) else {
             return Err(GateError::PolicyDenied(format!(
                 "repositorio no permitido: {}",
                 slug.as_str()
@@ -293,24 +310,21 @@ impl Policy {
 
     /// Devuelve true si `slug` permite auto-merge.
     pub fn auto_merge_enabled(&self, slug: &RepoSlug) -> bool {
-        self.allowed_repos
-            .get(slug.as_str())
+        self.repo_policy(slug)
             .map(|p| p.auto_merge && !p.read_only && p.status == RepoStatus::Active)
             .unwrap_or(false)
     }
 
     /// Devuelve true si `slug` esta en solo lectura.
     pub fn is_read_only(&self, slug: &RepoSlug) -> bool {
-        self.allowed_repos
-            .get(slug.as_str())
+        self.repo_policy(slug)
             .map(|p| p.read_only || p.status != RepoStatus::Active)
             .unwrap_or(true)
     }
 
     /// Devuelve la ruta local configurada para `slug`, si existe.
     pub fn local_path(&self, slug: &RepoSlug) -> Option<&str> {
-        self.allowed_repos
-            .get(slug.as_str())
+        self.repo_policy(slug)
             .and_then(|p| p.local_path.as_deref())
     }
 
@@ -380,7 +394,7 @@ impl Policy {
 
     /// Devuelve true si algun camino requiere revision humana obligatoria en `slug` (fail-closed).
     pub fn human_gate_required(&self, slug: &RepoSlug, paths: &[String]) -> bool {
-        let Some(rp) = self.allowed_repos.get(slug.as_str()) else {
+        let Some(rp) = self.repo_policy(slug) else {
             return true;
         };
         paths
@@ -390,7 +404,7 @@ impl Policy {
 
     /// Bloquea si los caminos mezclan dominios mutuamente excluyentes configurados para `slug`.
     pub fn check_domains(&self, slug: &RepoSlug, paths: &[String]) -> Result<(), GateError> {
-        let Some(rp) = self.allowed_repos.get(slug.as_str()) else {
+        let Some(rp) = self.repo_policy(slug) else {
             return Err(GateError::PolicyDenied(format!(
                 "repositorio no permitido: {}",
                 slug.as_str()
@@ -812,5 +826,42 @@ forbidden_paths: []
         assert!(res.is_err());
             if let Err(err) = res { assert_eq!(err.code(), "E_POLICY_DENIED"); }
         }
+    }
+
+    #[test]
+    fn rechaza_colision_de_casing_en_slugs_y_resuelve_case_insensitive() {
+        let dup = r#"
+version: 1
+allowed_repos:
+  - name: "4ndres30/Web-IA-studio"
+    auto_merge: false
+  - name: "4ndres30/Web-IA-Studio"
+    auto_merge: false
+auto_merge_limits:
+  max_lines: 10
+  max_files: 2
+  allowed_branch_prefixes: []
+forbidden_paths: []
+"#;
+        let err = Policy::load_from_text(dup);
+        assert!(err.is_err());
+        if let Err(e) = err {
+            assert_eq!(e.code(), "E_POLICY_DENIED");
+        }
+
+        let clean = r#"
+version: 1
+allowed_repos:
+  - name: "4ndres30/Web-IA-Studio"
+    auto_merge: false
+auto_merge_limits:
+  max_lines: 10
+  max_files: 2
+  allowed_branch_prefixes: []
+forbidden_paths: []
+"#;
+        let policy = require_ok(Policy::load_from_text(clean));
+        let lower = require_ok(RepoSlug::new("4ndres30/web-ia-studio"));
+        assert!(policy.validate_repo(&lower).is_ok());
     }
 }

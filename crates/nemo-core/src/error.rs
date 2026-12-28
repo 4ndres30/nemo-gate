@@ -9,6 +9,8 @@ use thiserror::Error;
 pub enum GateError {
     #[error("E_POLICY_DENIED: {0}")]
     PolicyDenied(String),
+    #[error("E_POLICY_DIRECT_WRITE_FORBIDDEN: {0}")]
+    PolicyDirectWriteForbidden(String),
     #[error("E_SCOPE_DRIFT: {0}")]
     ScopeDrift(String),
     #[error("E_DOMAIN_MIX: {0}")]
@@ -48,6 +50,7 @@ impl GateError {
     pub fn code(&self) -> &'static str {
         match self {
             GateError::PolicyDenied(_) => "E_POLICY_DENIED",
+            GateError::PolicyDirectWriteForbidden(_) => "E_POLICY_DIRECT_WRITE_FORBIDDEN",
             GateError::ScopeDrift(_) => "E_SCOPE_DRIFT",
             GateError::DomainMix(_) => "E_DOMAIN_MIX",
             GateError::ShaMismatch(_) => "E_SHA_MISMATCH",

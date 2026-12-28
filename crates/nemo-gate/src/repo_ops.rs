@@ -156,6 +156,7 @@ pub async fn create_repo(state: &AppState, params: Value) -> Result<Value, GateE
     let policy_path = std::path::Path::new("policy.yaml");
     let mut text = fs::read_to_string(policy_path)
         .map_err(|e| GateError::PolicyDenied(format!("no se pudo leer policy.yaml: {e}")))?;
+    let orig_text = text.clone();
     let marker = "allowed_repos:\n";
     let pos = text
         .find(marker)
@@ -167,8 +168,17 @@ pub async fn create_repo(state: &AppState, params: Value) -> Result<Value, GateE
             target_dir.display()
         ),
     );
-    fs::write(policy_path, &text)
-        .map_err(|e| GateError::PolicyDenied(format!("no se pudo escribir policy.yaml: {e}")))?;
+    Policy::load_from_text(&text)?;
+    let _ = fs::write(policy_path.with_file_name(".policy.yaml.bak"), &orig_text);
+    let tmp_policy = policy_path.with_file_name(".policy.yaml.tmp");
+    let mut f = fs::File::create(&tmp_policy)
+        .map_err(|e| GateError::PolicyDenied(format!("no se pudo crear temporal policy: {e}")))?;
+    std::io::Write::write_all(&mut f, text.as_bytes())
+        .map_err(|e| GateError::PolicyDenied(format!("no se pudo escribir temporal policy: {e}")))?;
+    f.sync_all()
+        .map_err(|e| GateError::PolicyDenied(format!("no se pudo sincronizar temporal policy: {e}")))?;
+    fs::rename(&tmp_policy, policy_path)
+        .map_err(|e| GateError::PolicyDenied(format!("no se pudo reemplazar policy.yaml: {e}")))?;
     state.policy_cache.clear();
     serde_json::to_value(&CreateRepoResult {
         repo: slug_str,
@@ -179,9 +189,20 @@ pub async fn create_repo(state: &AppState, params: Value) -> Result<Value, GateE
     .map_err(|e| GateError::GithubApi(format!("serializacion fallo: {e}")))
 }
 
+fn is_policy_yaml_path(path: &str) -> bool {
+    let norm = path.replace('\\', "/");
+    let trimmed = norm.trim_start_matches("./");
+    trimmed == "policy.yaml" || Path::new(trimmed).file_name().is_some_and(|n| n == "policy.yaml")
+}
+
 pub async fn file_write(state: &AppState, params: Value) -> Result<Value, GateError> {
     let p: FileWriteParams = serde_json::from_value(params)
         .map_err(|e| GateError::InvalidParams(format!("parametros file_write invalidos: {e}")))?;
+    if is_policy_yaml_path(&p.path) {
+        return Err(GateError::PolicyDirectWriteForbidden(
+            "escritura directa sobre policy.yaml prohibida; usa policy_manage".into(),
+        ));
+    }
     let slug_str = normalize_slug(&p.repo);
     let slug = RepoSlug::new(&slug_str)
         .map_err(|e| GateError::PolicyDenied(format!("slug invalido: {e}")))?;
