@@ -120,21 +120,6 @@ pub(super) fn resolve_host_cargo_bin(name: &str) -> Option<PathBuf> {
     None
 }
 
-/// Resuelve el directorio persistente de cache para `sccache` y lo crea si no existe.
-pub(super) fn ensure_sccache_dir() -> Option<PathBuf> {
-    let dir = env::var("SCCACHE_DIR")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env::var("HOME").ok().map(|h| PathBuf::from(h).join(".cache/sccache")))?;
-    let _ = fs::create_dir_all(&dir);
-    if dir.is_dir() {
-        Some(dir)
-    } else {
-        None
-    }
-}
-
 pub(super) fn validate_agy_effort(effort: &str) -> Result<String, GateError> {
     match effort {
         "low" | "medium" | "high" | "xhigh" | "max" => Ok(effort.to_string()),
@@ -471,31 +456,16 @@ pub(super) fn build_gate_command(
             }
         }
     }
-    let sccache_bin = resolve_host_cargo_bin("sccache");
-    let sccache_dir = if sccache_bin.is_some() {
-        ensure_sccache_dir()
-    } else {
-        None
-    };
-    if let Some(ref dir) = sccache_dir {
-        let s = dir.to_string_lossy().to_string();
-        b.args(["--bind", &s, &s]);
-    }
 
     b.args(["--chdir", &repo_str, "--", cmd_binary]);
     b.args(cmd_args);
     apply_safe_env(&mut b, &[], None);
-    if let (Some(bin), Some(dir)) = (sccache_bin, sccache_dir) {
-        b.env("RUSTC_WRAPPER", bin);
-        b.env("SCCACHE_DIR", dir);
-        b.env("SCCACHE_SERVER_UDS", "/tmp/nemo-gate-sccache.sock");
-        b.env("SCCACHE_IDLE_TIMEOUT", "10");
-        b.env("CARGO_INCREMENTAL", "0");
-    } else {
-        b.env("RUSTC_WRAPPER", "");
-        b.env_remove("SCCACHE_DIR");
-        b.env_remove("SCCACHE_CACHE_SIZE");
-    }
+    // Dentro de `bwrap` cada ejecucion tiene su propio `--tmpfs /tmp`; deshabilitar
+    // `sccache` evita el fallback/warning por socket UDS efimero inexistente.
+    b.env("RUSTC_WRAPPER", "");
+    b.env_remove("SCCACHE_DIR");
+    b.env_remove("SCCACHE_CACHE_SIZE");
+    b.env_remove("SCCACHE_SERVER_UDS");
     b.current_dir(repo_path)
         .process_group(0)
         .stdin(Stdio::null())
