@@ -665,3 +665,36 @@ fn policy_cache_usa_lkg_si_archivo_se_corrompe() -> Result<(), GateError> {
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[tokio::test]
+async fn mcp_tools_list_respects_38_tools_and_15kib_budget() -> Result<(), GateError> {
+    let state = AppState::new(None)?;
+    let resp = state
+        .handle_request(json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "tools/list",
+            "params": {}
+        }))
+        .await?;
+    let body = match resp {
+        Some(v) => v,
+        None => unreachable!("tools/list debe devolver respuesta"),
+    };
+    let result = body.get("result").cloned().unwrap_or(Value::Null);
+    let tools = result
+        .get("tools")
+        .and_then(|t| t.as_array())
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(tools.len(), 38, "presupuesto exacto de tools MCP debe ser 38");
+    let mut names = std::collections::BTreeSet::new();
+    for t in &tools {
+        let name = t.get("name").and_then(|n| n.as_str()).unwrap_or("");
+        assert!(!name.is_empty(), "tool sin nombre");
+        assert!(names.insert(name.to_string()), "tool duplicada: {name}");
+    }
+    let compact = serde_json::to_string(&result).unwrap_or_default();
+    assert!(compact.len() <= 15_360, "tools/list excede 15360B: {}B", compact.len());
+    Ok(())
+}

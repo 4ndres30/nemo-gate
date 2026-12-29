@@ -28,7 +28,7 @@ mod wa_dispatch;
 mod tests;
 
 pub use schema::{to_value, JsonRpcError, JsonRpcResponse};
-use schema::{from_value, normalize_json_schema};
+use schema::{compact_tool_entry, from_value, normalize_json_schema};
 
 use crate::github::GitHubClient;
 use crate::mcp_tools::{all_tool_schemas, OpencodeJobStatusResult};
@@ -195,6 +195,7 @@ impl AppState {
                 schemas.push(env_manage::env_manage_tool_schema());
                 schemas.push(mp_dispatch::mp_dispatch_tool_schema());
                 schemas.push(ta_dispatch::ta_dispatch_tool_schema());
+                let schemas: Vec<Value> = schemas.into_iter().map(compact_tool_entry).collect();
                 Some(to_value(serde_json::json!({ "tools": schemas }))?)
             }
             "tools/call" => Some(self.handle_tool_call(params).await?),

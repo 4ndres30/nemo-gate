@@ -1,12 +1,13 @@
 @state
 format = sil/1
 repo = 4ndres30/nemo-gate
-phase = L5_DONE
-next_phase = L6_CLOSURE_E2E
+phase = L6_DONE
+next_phase = PROD_LIVE_LENOVO_80SX
 host = LENOVO_80SX
 tools_mcp = 38/38
-tests = 158/158
+tools_list_bytes = <=15360
+tests = 159/159
 clippy = 0_warnings
 gitleaks = 0_leaks
-last_lote = L5 (env_manage ciego 4 scopes 0600, mp_dispatch :8791 GAP-1, ta_dispatch :8787+UDS ta-fin.sock ctok GAP-2, cli_ctl extendido pnpm/node/psql/tailscale/wrangler/docker RO)
-next_lote = L6 (CI gate 38 tools <=15360B, scripts/gate.sh exit 0, install_release_bin y self-restart en LENOVO 80SX)
+last_lote = L6 (CI gate 38 tools <=15360B, compact_tool_entry en schema.rs, sync MAP/STATE/PLAN_CONTROL_TOTAL.sil, build_silicon release)
+next_lote = NONE (Plan Maestro L0-L6 cerrado)

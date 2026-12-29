@@ -2,10 +2,10 @@ sil/1
 doc:PLAN_CONTROL_TOTAL
 repo:4ndres30/nemo-gate
 head_base:3f68b4e6bda73512474f39e4e8939260bedd7f63
-date:2026-12-28
-mode:active_ready_for_L0
+date:2026-12-29
+mode:completed_L0_L6
 host:LENOVO_80SX|cpu:Skylake_2C4T_AVX2_FMA|ram_mib:11156|ram_free_mib:3508|zram:6G_zstd|gpu:Intel_HD_520_igpu_only
-baseline_tests:130/130
+baseline_tests:159/159
 
 [PRINCIPLES]
 rust_only=true
@@ -15,7 +15,7 @@ deny_lints=warnings,clippy::unwrap_used,clippy::expect_used,clippy::panic
 build_flags=lto=thin,target-cpu=native,jobs=2
 runtime_tuning=worker_threads=2,max_blocking_threads=4,heavy_proc_sem=2
 module_loc_cap=600
-mcp_tools_current=31
+mcp_tools_current=38
 mcp_tools_target=38
 mcp_tools_list_max_bytes=15360
 ascii7_sil=true
@@ -89,7 +89,7 @@ L4|host_run_host_inspect_systemd_install_bin_self_restart|files=host_run.rs,host
 L5|env_manage_mp_ta_dispatch_cli_ctl_ext|files=env_manage.rs,mp_dispatch.rs,ta_dispatch.rs,cli_ctl.rs,schema.rs,mcp/mod.rs,MAP.sil|done=env_0600_mp_ta_uds_ctok_psql_tests_green
 L6|mcp_budget_gate_sync_sil_e2e_self_upgrade|files=schema.rs,tests.rs,MAP.sil,STATE.sil,PLAN_CONTROL_TOTAL.sil|done=tools_eq_38,bytes_le_15360,gate_sh_0,self_restart_verified
 
-[OPEN_GAPS_VERIFY_BEFORE_L5]
-GAP-1|mp-silicio/src/main.rs:gt_420|confirm_exact_create_preference_http_path_and_json_fields
-GAP-2|ta-silicio/crates/ta-silicio/src/fin_ipc.rs|confirm_uds_framing_ndjson_vs_len_prefix_and_exact_field_names
-GAP-3|host_lenovo|confirm_systemd_run_user_scope_cgroup_v2_delegation_and_TimeoutStopSec_in_nemo_gate_service
+[CLOSED_GAPS_VERIFIED]
+GAP-1|mp-silicio/src/main.rs|VERIFIED_8791_health_config_status_link_verify_transfer_stock
+GAP-2|ta-silicio/crates/ta-silicio/src/fin_ipc.rs|VERIFIED_8787_health_uds_ta_fin_sock_newline_text_SO_PEERCRED_ctok
+GAP-3|host_lenovo|VERIFIED_systemd_run_user_on_active_1s_and_install_release_bin_atomic

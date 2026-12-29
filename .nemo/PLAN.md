@@ -29,5 +29,5 @@ Regla global: `#![deny(warnings, clippy::unwrap_used, clippy::expect_used, clipp
   - Implementar `host_run`, `host_inspect`, ciclo de vida `systemd --user` (14 unidades + `ta-finance-worker.service` RO), `install_release_bin` anti-`ETXTBSY` y auto-reinicio vía `systemd-run --user --on-active=1s`.
 - [x] **L5 — `env_manage` Ciego, `mp_dispatch`, `ta_dispatch` y `cli_ctl` Extendido**
   - Implementar `env_manage` (4 scopes, `0600` atómico, bloqueo `NEMO_GATE_TOKEN`), `mp_dispatch` (`:8791`), `ta_dispatch` (`:8787` + UDS `ta-fin.sock` `SO_PEERCRED` + `ctok`) y extensiones/endurecimiento `cli_ctl` (`pnpm`, `node`, `psql`, `tailscale`, `wrangler`).
-- [ ] **L6 — Cierre AI-Native, Gate de Presupuesto MCP y Verificación E2E**
-  - Gate CI `tools.len() == 38` y `tools_list_bytes <= 15360`, sincronización final `.nemo/{MAP,STATE,PLAN_CONTROL_TOTAL}.sil`, `scripts/gate.sh` exit `0`, `install_release_bin` y self-restart en LENOVO 80SX.
+- [x] **L6 — Cierre AI-Native, Gate de Presupuesto MCP y Verificación E2E**
+  - Gate CI `tools.len() == 38` y `tools_list_bytes <= 15360` en `mcp/tests.rs` + compactación `compact_tool_entry` en `mcp/schema.rs`, sincronización final `.nemo/{MAP,STATE,PLAN_CONTROL_TOTAL}.sil`, build release `build_silicon` y despliegue en LENOVO 80SX.

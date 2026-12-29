@@ -41,7 +41,7 @@ crates/nemo-gate/src/repo_ops.rs | operaciones de escritura controlada con CAS F
 
 # domain: mcp-handlers (modulo mcp/ descompuesto por dominio semantico)
 crates/nemo-gate/src/mcp/mod.rs | AppState, router JSON-RPC 2.0, cache policy/index y repo locks | AppState, handle_request, handle_tool_call, load_policy, normalize_slug
-crates/nemo-gate/src/mcp/schema.rs | envoltorios JSON-RPC 2.0 y normalizador JSON Schema | JsonRpcResponse, JsonRpcError, to_value, normalize_json_schema
+crates/nemo-gate/src/mcp/schema.rs | envoltorios JSON-RPC 2.0, normalizador y compactador JSON Schema <=15KiB | JsonRpcResponse, JsonRpcError, to_value, normalize_json_schema, compact_tool_entry
 crates/nemo-gate/src/mcp/gates.rs | handlers de politica, auditoria, PR gates, veredicto y merge | tool_repo_status, tool_lock_scope, tool_run_gates, tool_audit_snapshot, tool_diff_symbol, tool_submit_verdict, tool_merge_pr
 crates/nemo-gate/src/mcp/fs_tools.rs | handlers de arbol, lectura con hash/base64/O_NOFOLLOW, listado, busqueda, sync y MAP.sil | tool_repo_tree, tool_file_read, tool_repos_list, tool_repo_search, tool_repo_sync_diff, tool_read_ai_map
 crates/nemo-gate/src/mcp/file_edit.rs | edicion atomica patch/delete/move con CAS FNV-1a y primitivas anti-symlink O_NOFOLLOW | file_edit_tool_schema, handle_file_edit, reject_symlink_ancestors, read_file_nofollow, write_atomic_nofollow
