@@ -403,8 +403,8 @@ async fn opencode_lock_rechaza_segundo_job_concurrent() -> Result<(), GateError>
 async fn opencode_concurrency_cap_rechaza_tercer_job() -> Result<(), GateError> {
     let _ = std::env::set_current_dir("/home/javier-h/Proyectos/nemo-gate");
     let state = AppState::new(None)?;
-    let _p1 = state.opencode_sem.clone().try_acquire_owned();
-    let _p2 = state.opencode_sem.clone().try_acquire_owned();
+    let _p1 = state.heavy_proc_sem.clone().try_acquire_owned();
+    let _p2 = state.heavy_proc_sem.clone().try_acquire_owned();
     let params = json!({
         "repo": "4ndres30/nemo-gate",
         "task_prompt": "hola",
@@ -416,6 +416,17 @@ async fn opencode_concurrency_cap_rechaza_tercer_job() -> Result<(), GateError> 
         Ok(_) => unreachable!("esperaba E_CONCURRENCY_CAP"),
     };
     assert_eq!(err.code(), "E_CONCURRENCY_CAP");
+    Ok(())
+}
+
+#[test]
+fn heavy_proc_sem_is_unified_singleton_cap_2() -> Result<(), GateError> {
+    let state = AppState::new(None)?;
+    assert!(Arc::ptr_eq(
+        &state.heavy_proc_sem,
+        &proc_util::heavy_proc_semaphore()
+    ));
+    assert_eq!(proc_util::HEAVY_PROC_MAX, 2);
     Ok(())
 }
 

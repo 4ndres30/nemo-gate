@@ -3,7 +3,6 @@
 //! Puertas locales (`run_local_gate`) en sandbox `bwrap` (Rust + Node/TS `pnpm_*` + `.nemo/gates.yaml`)
 //! y persistencia CAS FNV-1a de `.nemo/STATE.sil` (`ctx_resume` / `ctx_checkpoint`).
 
-use super::proc_util::heavy_proc_semaphore;
 use super::sandbox::{build_gate_command, resolve_host_cargo_bin, run_child_bounded};
 use super::{from_value, normalize_slug, to_value, AppState};
 use crate::mcp_tools::{
@@ -172,7 +171,9 @@ impl AppState {
 
         const TIMEOUT_SECS: u64 = 180;
 
-        let _heavy_permit = heavy_proc_semaphore()
+        let _heavy_permit = self
+            .heavy_proc_sem
+            .clone()
             .acquire_owned()
             .await
             .map_err(|_| GateError::ConcurrencyCap("heavy_proc_sem cerrado".into()))?;

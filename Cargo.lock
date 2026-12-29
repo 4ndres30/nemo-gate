@@ -757,7 +757,6 @@ dependencies = [
  "nemo-compute",
  "nemo-core",
  "nex0-kernels",
- "once_cell",
  "reqwest",
  "schemars",
  "serde",

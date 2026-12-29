@@ -1,13 +1,13 @@
 @state
 format = sil/1
 repo = 4ndres30/nemo-gate
-phase = V2_L0_DONE
-next_phase = V2_L1_BWRAP_SILICON
+phase = V2_L1_DONE
+next_phase = V2_L2_PATCH_B64_HTTP_LOC
 host = LENOVO_80SX
 tools_mcp = 38/38
 tools_list_bytes = <=15360
-tests = 166/166
+tests = 171/171
 clippy = 0_warnings
 gitleaks = 0_leaks
-last_lote = V2-L0 (P0 anti-bypass ./env, LKG in-place ino+fnv1a, AuditLogger singleton+resume+verify_chain, env_manage 5 canonical scopes, typed GateError, policy.yaml cleanup Web-IA-studio-2)
-next_lote = V2-L1 (bwrap mask .env/.key/.pem + cgroup scope + unify heavy_proc_sem=2 + max_blocking_threads=4 + split opencode_delta.rs)
+last_lote = V2-L1 (bwrap mask .env/.key/.pem /dev/null, host_run drop curl/psql + cgroup 1024M/150%/128t, unified heavy_proc_sem=2, max_blocking_threads=4, drop once_cell, split opencode_delta.rs + allowed_env CI)
+next_lote = V2-L2 (file_edit old/new base64, file_read 6MiB + canonical root, tokio::signal without unsafe, redact HTTP stderr, disable legacy /mcp/{token}, split http_oauth.rs & policy_search.rs <=600 LOC)

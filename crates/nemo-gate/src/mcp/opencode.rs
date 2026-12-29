@@ -1,8 +1,11 @@
-#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![deny(warnings, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! Orquestador de trabajos `dispatch_opencode` / `dispatch_agy` (sincrono y asincrono),
-//! cancelacion por PGID, LRU de trabajos activos y auditoria delta FNV-1a con rollback.
+//! cancelacion por PGID, LRU de trabajos activos y semaforo unificado `heavy_proc_sem=2`.
 
+use super::opencode_delta::{
+    audit_and_delta_rollback, format_wire_sil, snapshot_dirty_hashes, summarize_run_outcome,
+};
 use super::sandbox::{
     build_agy_command, build_opencode_command, run_child_bounded, send_pgid_signal,
     validate_agy_effort, validate_agy_model, SIGKILL, SIGTERM,
@@ -14,16 +17,12 @@ use crate::mcp_tools::{
 };
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
-use nemo_core::audit::{AuditInput, AuditLogger};
 use nemo_core::error::GateError;
 use nemo_core::git_cli;
-use nemo_core::policy::Policy;
 use nemo_core::types::RepoSlug;
 use serde_json::Value;
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{oneshot, Mutex, OwnedMutexGuard, OwnedSemaphorePermit};
@@ -39,7 +38,7 @@ const MAX_JOBS: usize = 50;
 const OPENCODE_MAX_TAIL_BYTES: usize = 64 * 1024;
 
 /// Guardia RAII que garantiza la liberacion de lock de repo, mapa de activos,
-/// mapa de hijos, directorio efimero `$HOME`, cache de indice y semaforo global.
+/// mapa de hijos, directorio efimero `$HOME`, cache de indice y semaforo unificado.
 struct ActiveJobGuard {
     slug_key: String,
     job_id: String,
@@ -74,84 +73,6 @@ enum AgentBackend {
         model: Option<String>,
         effort: Option<String>,
     },
-}
-
-/// Resultado de auditoria delta tras ejecutar OpenCode / Agy.
-struct DeltaAuditOutcome {
-    files_touched: Vec<String>,
-    violation: Option<GateError>,
-    rolled_back: bool,
-}
-
-/// Registra un rollback delta en el WAL append-only `audit.jsonl` (0600, rotado 10 MiB).
-fn append_rollback_audit(
-    job_id: Option<&str>,
-    repo_root: &str,
-    ok: bool,
-    files_touched: &[String],
-    touched_forbidden: &[String],
-) {
-    let Some(logger) = AuditLogger::default_host_logger() else {
-        return;
-    };
-    let rec = AuditInput {
-        actor: "nemo-gate".to_string(),
-        layer: 3,
-        tool: "opencode_delta_rollback".to_string(),
-        action: if touched_forbidden.is_empty() {
-            "delta_rollback".to_string()
-        } else {
-            "forbidden_path_rollback".to_string()
-        },
-        scope: format!("{}:{}", repo_root, job_id.unwrap_or("sync")),
-        keys_affected: files_touched.to_vec(),
-        decision: if ok { "allow".to_string() } else { "rollback".to_string() },
-        deny_reason: if touched_forbidden.is_empty() {
-            None
-        } else {
-            Some(format!("forbidden={}", touched_forbidden.join(",")))
-        },
-        exit_code: None,
-        duration_ms: 0,
-    };
-    let _ = logger.append(rec);
-}
-
-/// Extrae la primera linea relevante de error en stdout/stderr (capada a 160 chars).
-fn extract_first_err_line(stdout: &str, stderr: &str) -> Option<String> {
-    for src in [stderr, stdout] {
-        for line in src.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if trimmed.contains("error[")
-                || trimmed.starts_with("error:")
-                || trimmed.contains("FAILED")
-                || trimmed.contains("E_")
-            {
-                let clipped: String = trimmed.chars().take(160).collect();
-                return Some(clipped);
-            }
-        }
-    }
-    None
-}
-
-/// Formatea la linea compacta `sil/1` para telemetria M2M.
-fn format_wire_sil(
-    repo: &str,
-    ok: bool,
-    exit_code: Option<i32>,
-    files: &[String],
-    first_err: Option<&str>,
-) -> String {
-    let ec = exit_code.map_or_else(|| "none".to_string(), |c| c.to_string());
-    let err = first_err.unwrap_or("none").replace('|', "/");
-    format!(
-        "@op=oc|repo={repo}|ok={ok}|ec={ec}|files={}|err={err}",
-        files.len()
-    )
 }
 
 impl AppState {
@@ -203,11 +124,7 @@ impl AppState {
                 GateError::PolicyDenied(format!("repo sin local_path: {}", slug.as_str()))
             })?;
 
-        let extra_allowed = policy
-            .allowed_repos
-            .get(slug.as_str())
-            .map(|rp| rp.allowed_env.clone())
-            .unwrap_or_default();
+        let extra_allowed = policy.allowed_env(&slug);
 
         for path in &p.allowed_files {
             if Path::new(path)
@@ -233,9 +150,8 @@ impl AppState {
             p.timeout_secs.clamp(TIMEOUT_MIN_SECS, TIMEOUT_MAX_SECS)
         };
 
-        let state_header = Self::read_state_header(Path::new(repo_root));
         let mut full_prompt = String::new();
-        if let Some(hdr) = state_header {
+        if let Some(hdr) = Self::read_state_header(Path::new(repo_root)) {
             full_prompt.push_str(&hdr);
             full_prompt.push_str("\n\n");
         }
@@ -263,12 +179,12 @@ impl AppState {
         );
 
         let sem_permit = self
-            .opencode_sem
+            .heavy_proc_sem
             .clone()
             .try_acquire_owned()
             .map_err(|_| {
                 GateError::ConcurrencyCap(
-                    "limite global de concurrencia opencode alcanzado (max=2)".to_string(),
+                    "limite global de concurrencia alcanzado (heavy_proc_sem max=2)".to_string(),
                 )
             })?;
 
@@ -310,7 +226,7 @@ impl AppState {
         };
 
         let base_head = git_cli::git_rev_parse_head(Path::new(repo_root)).unwrap_or_default();
-        let pre_snapshot = Self::snapshot_dirty_hashes(repo_root)?;
+        let pre_snapshot = snapshot_dirty_hashes(repo_root)?;
 
         let mut cmd = match &backend {
             AgentBackend::Opencode => build_opencode_command(
@@ -411,7 +327,7 @@ impl AppState {
                 };
 
                 let was_cancelled = cancelled_bg.remove(&job_id_bg).is_some();
-                let audit = Self::audit_and_delta_rollback(
+                let audit = audit_and_delta_rollback(
                     &repo_root_bg,
                     &policy_bg,
                     &base_head,
@@ -422,33 +338,15 @@ impl AppState {
                     Some(&job_id_bg),
                 )
                 .await;
-
-                let final_ok = ok && !was_cancelled && audit.violation.is_none();
-                let status = if was_cancelled {
-                    "cancelled".to_string()
-                } else if final_ok {
-                    "done".to_string()
-                } else {
-                    "failed".to_string()
-                };
-                let first_err = audit
-                    .violation
-                    .as_ref()
-                    .map(|e| e.to_string())
-                    .or_else(|| extract_first_err_line(&stdout, &stderr));
-                let error = if let Some(v) = audit.violation {
-                    Some(v.to_string())
-                } else if !ok && !was_cancelled {
-                    Some(format!("{backend_name} run finalizo sin exito"))
-                } else {
-                    None
-                };
-                let wire = format_wire_sil(
+                let summary = summarize_run_outcome(
                     &repo_slug_bg,
-                    final_ok,
+                    backend_name,
+                    ok,
+                    was_cancelled,
                     exit_code,
-                    &audit.files_touched,
-                    first_err.as_deref(),
+                    &stdout,
+                    &stderr,
+                    &audit,
                 );
 
                 jobs_bg.insert(
@@ -456,17 +354,17 @@ impl AppState {
                     OpencodeJobStatusResult {
                         job_id: job_id_bg,
                         repo: repo_slug_bg,
-                        status,
-                        ok: Some(final_ok),
+                        status: summary.status,
+                        ok: Some(summary.final_ok),
                         exit_code,
                         stdout,
                         stderr,
                         truncated,
                         effective_timeout_secs: timeout_secs,
-                        error,
+                        error: summary.error,
                         files_touched: audit.files_touched,
-                        first_err_line: first_err,
-                        wire_sil: Some(wire),
+                        first_err_line: summary.first_err,
+                        wire_sil: Some(summary.wire_sil),
                     },
                 );
             });
@@ -497,7 +395,7 @@ impl AppState {
         )
         .await?;
 
-        let audit = Self::audit_and_delta_rollback(
+        let audit = audit_and_delta_rollback(
             repo_root,
             &policy,
             &base_head,
@@ -508,42 +406,30 @@ impl AppState {
             Some(&job_id),
         )
         .await;
-
-        let final_ok = ok && audit.violation.is_none();
-        let first_err = audit
-            .violation
-            .as_ref()
-            .map(|e| e.to_string())
-            .or_else(|| extract_first_err_line(&stdout, &stderr));
-        let wire = format_wire_sil(
+        let summary = summarize_run_outcome(
             &p.repo,
-            final_ok,
+            backend_name,
+            ok,
+            false,
             exit_code,
-            &audit.files_touched,
-            first_err.as_deref(),
+            &stdout,
+            &stderr,
+            &audit,
         );
-
-        let status_str = if final_ok {
-            "done"
-        } else if audit.rolled_back {
-            "rolled_back"
-        } else {
-            "failed"
-        };
 
         to_value(DispatchOpencodeResult {
             repo: p.repo,
-            ok: final_ok,
+            ok: summary.final_ok,
             exit_code,
             effective_timeout_secs,
             stdout,
             stderr,
             truncated,
             job_id: None,
-            status: Some(status_str.to_string()),
+            status: Some(summary.status),
             files_touched: audit.files_touched,
-            first_err_line: first_err,
-            wire_sil: Some(wire),
+            first_err_line: summary.first_err,
+            wire_sil: Some(summary.wire_sil),
         })
     }
 
@@ -572,7 +458,10 @@ impl AppState {
             });
         }
         let repo_slug = normalize_slug(&entry.repo);
-        let handle_slot = self.opencode_children.get(&p.job_id).map(|r| Arc::clone(r.value()));
+        let handle_slot = self
+            .opencode_children
+            .get(&p.job_id)
+            .map(|r| Arc::clone(r.value()));
         if let Some(slot) = handle_slot {
             let mut guard = slot.lock().await;
             if let Some(handle) = guard.as_mut() {
@@ -636,161 +525,6 @@ impl AppState {
                 "job_id desconocido: {}",
                 p.job_id
             ))),
-        }
-    }
-
-    fn snapshot_dirty_hashes(repo_root: &str) -> Result<HashMap<String, Option<u64>>, GateError> {
-        let mut snapshot: HashMap<String, Option<u64>> = HashMap::new();
-        let output = std::process::Command::new("git")
-            .args(["status", "--porcelain", "-uall"])
-            .current_dir(repo_root)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .map_err(|error| {
-                GateError::GitExec(format!("no se pudo ejecutar git status: {error}"))
-            })?;
-        if !output.status.success() {
-            return Ok(snapshot);
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        for line in stdout.lines() {
-            let line = line.trim_end();
-            if line.is_empty() {
-                continue;
-            }
-            let mut ruta = line.get(3..).unwrap_or(line).trim();
-            ruta = ruta.split(" -> ").last().unwrap_or(ruta).trim();
-            ruta = ruta.strip_prefix("./").unwrap_or(ruta);
-            let full_path = Path::new(repo_root).join(ruta);
-            let hash = fs::read(&full_path).ok().map(|content| Self::fnv1a_64(&content));
-            snapshot.insert(ruta.to_string(), hash);
-        }
-        Ok(snapshot)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn audit_and_delta_rollback(
-        repo_root: &str,
-        policy: &Policy,
-        base_head: &str,
-        allowed_files: &[String],
-        pre_snapshot: &HashMap<String, Option<u64>>,
-        ok: bool,
-        auto_rollback: bool,
-        job_id: Option<&str>,
-    ) -> DeltaAuditOutcome {
-        let mut files_touched: Vec<String> = Vec::new();
-        let mut touched_untracked: Vec<String> = Vec::new();
-        let mut touched_forbidden: Vec<String> = Vec::new();
-        let mut violation: Option<GateError> = None;
-
-        let current_head = git_cli::git_rev_parse_head(Path::new(repo_root)).unwrap_or_default();
-        let head_changed =
-            !base_head.is_empty() && !current_head.is_empty() && current_head != base_head;
-        if head_changed {
-            violation = Some(GateError::GateSecBlock(format!(
-                "bypass detectado: HEAD cambio de {base_head} a {current_head}"
-            )));
-            let _ = tokio::process::Command::new("git")
-                .args(["reset", "--mixed", base_head])
-                .current_dir(repo_root)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
-        }
-
-        if let Ok(output) = tokio::process::Command::new("git")
-            .args(["status", "--porcelain", "-uall"])
-            .current_dir(repo_root)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .await
-        {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                for line in stdout.lines() {
-                    let line = line.trim_end();
-                    if line.is_empty() {
-                        continue;
-                    }
-                    let is_untracked = line.starts_with("??");
-                    let mut ruta = line.get(3..).unwrap_or(line).trim();
-                    ruta = ruta.split(" -> ").last().unwrap_or(ruta).trim();
-                    ruta = ruta.strip_prefix("./").unwrap_or(ruta);
-
-                    let full_path = Path::new(repo_root).join(ruta);
-                    let current_hash = fs::read(&full_path).ok().map(|c| Self::fnv1a_64(&c));
-                    if let Some(pre_hash) = pre_snapshot.get(ruta) {
-                        if pre_hash == &current_hash {
-                            continue;
-                        }
-                    }
-
-                    files_touched.push(ruta.to_string());
-                    if is_untracked && !pre_snapshot.contains_key(ruta) {
-                        touched_untracked.push(ruta.to_string());
-                    }
-
-                    if policy.forbidden.is_match(ruta) {
-                        touched_forbidden.push(ruta.to_string());
-                        if violation.is_none() {
-                            violation = Some(GateError::GateSecBlock(format!(
-                                "cambio en ruta prohibida: {ruta}"
-                            )));
-                        }
-                    } else if !allowed_files.is_empty() {
-                        let permitido = allowed_files
-                            .iter()
-                            .any(|f| f.strip_prefix("./").unwrap_or(f) == ruta);
-                        if !permitido && violation.is_none() {
-                            violation = Some(GateError::GateScopeDeny(format!(
-                                "cambio fuera del alcance permitido: {ruta}"
-                            )));
-                        }
-                    }
-                }
-            }
-        }
-
-        let must_rollback = head_changed
-            || !touched_forbidden.is_empty()
-            || violation.is_some()
-            || (auto_rollback && !ok);
-
-        if must_rollback && !files_touched.is_empty() {
-            for ruta in &files_touched {
-                if touched_untracked.contains(ruta) {
-                    let _ = fs::remove_file(Path::new(repo_root).join(ruta));
-                } else {
-                    let _ = tokio::process::Command::new("git")
-                        .args(["checkout", "--", ruta])
-                        .current_dir(repo_root)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()
-                        .await;
-                }
-            }
-            append_rollback_audit(
-                job_id,
-                repo_root,
-                ok,
-                &files_touched,
-                &touched_forbidden,
-            );
-        }
-
-        DeltaAuditOutcome {
-            files_touched,
-            violation,
-            rolled_back: must_rollback,
         }
     }
 }

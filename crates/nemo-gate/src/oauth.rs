@@ -183,7 +183,7 @@ fn validate_client_credentials(stw: &OAuthState, cid: &str, csec: &str) -> bool 
 }
 
 pub fn oauth_state() -> Arc<RwLock<OAuthState>> {
-    static STATE: once_cell::sync::Lazy<Arc<RwLock<OAuthState>>> = once_cell::sync::Lazy::new(|| {
+    static STATE: std::sync::LazyLock<Arc<RwLock<OAuthState>>> = std::sync::LazyLock::new(|| {
         let mut clients = HashMap::new();
         if let (Some(cid), Some(csec)) = (static_client_id(), static_client_secret()) {
             clients.insert(cid.clone(), OAuthClient {

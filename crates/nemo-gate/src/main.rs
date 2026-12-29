@@ -81,8 +81,19 @@ async fn run_stdio(state: Arc<AppState>) -> Result<(), GateError> {
     Ok(())
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() -> Result<(), GateError> {
+fn main() -> Result<(), GateError> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(4)
+        .enable_all()
+        .build()
+        .map_err(|error| {
+            GateError::GitExec(format!("no se pudo iniciar runtime tokio: {error}"))
+        })?;
+    runtime.block_on(async_main())
+}
+
+async fn async_main() -> Result<(), GateError> {
     let github = GitHubClient::new().ok();
     let state = Arc::new(AppState::new(github.map(Arc::new))?);
 

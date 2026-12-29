@@ -39,6 +39,82 @@ pub(super) fn bwrap_available() -> bool {
     Path::new("/usr/bin/bwrap").exists()
 }
 
+const MAX_SECRET_SCAN_DEPTH: u8 = 4;
+const MAX_SECRET_MASKS: usize = 128;
+
+fn is_secret_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == ".env"
+        || lower.starts_with(".env.")
+        || lower.ends_with(".key")
+        || lower.ends_with(".pem")
+}
+
+fn is_secret_scan_ignored_dir(name: &str) -> bool {
+    matches!(
+        name,
+        ".git" | "target" | "node_modules" | "dist" | ".astro" | ".next" | ".wrangler" | ".cache"
+    )
+}
+
+fn walk_repo_secrets(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
+    if out.len() >= MAX_SECRET_MASKS {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<_> = entries.flatten().collect();
+    children.sort_by_key(|e| e.file_name());
+    for entry in children {
+        if out.len() >= MAX_SECRET_MASKS {
+            break;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if meta.file_type().is_file() {
+            if is_secret_filename(&name_str) {
+                out.push(path);
+            }
+        } else if meta.file_type().is_dir() && depth > 0 && !is_secret_scan_ignored_dir(&name_str) {
+            walk_repo_secrets(&path, depth - 1, out);
+        }
+    }
+}
+
+/// Recolecta archivos regulares sensibles (`.env`, `.env.*`, `*.key`, `*.pem`) dentro de `repo_root`
+/// sin seguir symlinks, para enmascararlos con `--ro-bind /dev/null <path>` dentro de `bwrap`.
+pub(super) fn collect_repo_secret_paths(repo_root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    walk_repo_secrets(repo_root, MAX_SECRET_SCAN_DEPTH, &mut out);
+    out
+}
+
+/// Agrega flags `--ro-bind /dev/null <secret>` a un vector de argumentos `bwrap`.
+pub(super) fn append_repo_secret_mask_args(args: &mut Vec<String>, repo_root: &Path) {
+    for secret in collect_repo_secret_paths(repo_root) {
+        args.push("--ro-bind".to_string());
+        args.push("/dev/null".to_string());
+        args.push(secret.to_string_lossy().into_owned());
+    }
+}
+
+/// Agrega flags `--ro-bind /dev/null <secret>` directamente a un `Command` de `bwrap`.
+pub(super) fn append_repo_secret_masks(cmd: &mut Command, repo_root: &Path) {
+    let mut mask_args = Vec::new();
+    append_repo_secret_mask_args(&mut mask_args, repo_root);
+    if !mask_args.is_empty() {
+        cmd.args(&mask_args);
+    }
+}
+
 /// Resuelve variables de entorno seguras: `SAFE_VARS` mas las de `extra_allowed`
 /// que no esten prohibidas mediante `is_forbidden_env_var`.
 pub(super) fn resolve_safe_env_with<F>(
@@ -274,6 +350,7 @@ pub(super) fn build_opencode_command(
         b.args(["--tmpfs", parent_str.as_ref()]);
     }
     b.args(["--bind", &repo_str, &repo_str]);
+    append_repo_secret_masks(&mut b, repo_path);
     b.args(["--chdir", &repo_str, "--", "opencode", "run", prompt]);
     b.current_dir(repo_path)
         .process_group(0)
@@ -378,6 +455,7 @@ pub(super) fn build_agy_command(
         b.args(["--tmpfs", parent.to_string_lossy().as_ref()]);
     }
     b.args(["--bind", &repo_str, &repo_str]);
+    append_repo_secret_masks(&mut b, repo_path);
     let agy_bin = resolve_host_cargo_bin("agy")
         .ok_or_else(|| GateError::OcBootMiss("binario agy no encontrado en el host".to_string()))?;
     let agy_resolved = fs::canonicalize(&agy_bin).unwrap_or(agy_bin);
@@ -430,6 +508,7 @@ pub(super) fn build_gate_command(
         b.args(["--tmpfs", parent_str.as_ref()]);
     }
     b.args(["--bind", &repo_str, &repo_str]);
+    append_repo_secret_masks(&mut b, repo_path);
 
     if let Ok(home) = env::var("HOME") {
         let home_path = PathBuf::from(&home);
@@ -644,5 +723,32 @@ mod env_tests {
         assert!(!out.contains("TOKEN1234"));
         assert!(out.contains("ab"));
         assert!(out.contains("X"));
+    }
+
+    #[test]
+    fn collect_repo_secret_paths_finds_env_key_pem_and_skips_ignored_dirs() {
+        let dir = std::env::temp_dir().join(format!("nemo-secret-scan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(fs::create_dir_all(dir.join("apps/api")).is_ok());
+        assert!(fs::create_dir_all(dir.join("node_modules/pkg")).is_ok());
+        assert!(fs::write(dir.join(".env"), "A=1\n").is_ok());
+        assert!(fs::write(dir.join(".env.production"), "B=2\n").is_ok());
+        assert!(fs::write(dir.join("apps/api/tls.key"), "KEY\n").is_ok());
+        assert!(fs::write(dir.join("apps/api/cert.PEM"), "PEM\n").is_ok());
+        assert!(fs::write(dir.join("apps/api/main.rs"), "fn main() {}\n").is_ok());
+        assert!(fs::write(dir.join("node_modules/pkg/.env"), "IGNORED=1\n").is_ok());
+
+        let found = collect_repo_secret_paths(&dir);
+        let names: Vec<String> = found
+            .iter()
+            .filter_map(|p| p.strip_prefix(&dir).ok())
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 4);
+        assert!(names.contains(&".env".to_string()));
+        assert!(names.contains(&".env.production".to_string()));
+        assert!(names.contains(&"apps/api/tls.key".to_string()));
+        assert!(names.contains(&"apps/api/cert.PEM".to_string()));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

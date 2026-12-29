@@ -18,6 +18,7 @@ mod local_gate;
 mod meta_graph;
 mod mp_dispatch;
 mod opencode;
+mod opencode_delta;
 pub(crate) mod policy_manage;
 pub(crate) mod proc_util;
 mod sandbox;
@@ -62,9 +63,6 @@ pub(super) const FORBIDDEN_PATHS: &[&str] = &[
 
 /// TTL del cache caliente de `RepoIndex` en segundos.
 const INDEX_CACHE_TTL_SECS: u64 = 10;
-
-/// Tope global de concurrencia para `dispatch_opencode` (E_CONCURRENCY_CAP).
-const OPENCODE_CONCURRENCY_CAP: usize = 2;
 
 /// Handle de un trabajo opencode en ejecucion para cancelacion por PGID + oneshot.
 pub struct RunningJobHandle {
@@ -125,8 +123,8 @@ pub struct AppState {
     pub opencode_children: Arc<DashMap<String, Arc<Mutex<Option<RunningJobHandle>>>>>,
     /// Conjunto de job_ids marcados como cancelados.
     pub opencode_cancelled: Arc<DashMap<String, ()>>,
-    /// Semaforo global de concurrencia opencode (maximo 2 simultaneos).
-    pub opencode_sem: Arc<Semaphore>,
+    /// Semaforo global unificado de procesos pesados (opencode/agy/gates/host_run, max=2).
+    pub heavy_proc_sem: Arc<Semaphore>,
     /// Orden de insercion de job_ids para eviccion FIFO (maximo 50, LOGS_LRU50).
     pub opencode_order: Arc<Mutex<VecDeque<String>>>,
 }
@@ -142,7 +140,7 @@ impl AppState {
             opencode_active: Arc::new(DashMap::new()),
             opencode_children: Arc::new(DashMap::new()),
             opencode_cancelled: Arc::new(DashMap::new()),
-            opencode_sem: Arc::new(Semaphore::new(OPENCODE_CONCURRENCY_CAP)),
+            heavy_proc_sem: proc_util::heavy_proc_semaphore(),
             opencode_order: Arc::new(Mutex::new(VecDeque::new())),
         })
     }
