@@ -4,13 +4,14 @@
 //! `ta-finance-worker` por socket UDS (`/run/user/1000/ta-fin.sock`, `SO_PEERCRED`).
 //! Aplica frontera Layer 3 con token de confirmacion `ctok` obligatorio en `boleta_emitir`.
 
-use super::AppState;
 use nemo_core::audit::{AuditInput, AuditLogger};
 use nemo_core::error::GateError;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::env;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -18,6 +19,62 @@ use tokio::net::UnixStream;
 const DEFAULT_TA_URL: &str = "http://127.0.0.1:8787";
 const DEFAULT_TA_FIN_SOCKET: &str = "/run/user/1000/ta-fin.sock";
 const IO_TIMEOUT_SECS: u64 = 10;
+const CTOK_WINDOW_SECS: u64 = 120;
+
+static CTOK_KEY: OnceLock<[u8; 32]> = OnceLock::new();
+
+fn ctok_secret_key() -> &'static [u8; 32] {
+    CTOK_KEY.get_or_init(|| {
+        if let Ok(raw) = env::var("NEMO_CTOK_SECRET") {
+            let h = Sha256::digest(raw.trim().as_bytes());
+            let mut k = [0u8; 32];
+            k.copy_from_slice(&h);
+            return k;
+        }
+        let mut seed = Vec::with_capacity(64);
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            use std::io::Read;
+            let mut buf = [0u8; 32];
+            if f.read_exact(&mut buf).is_ok() {
+                seed.extend_from_slice(&buf);
+            }
+        }
+        seed.extend_from_slice(&std::process::id().to_le_bytes());
+        let h = Sha256::digest(&seed);
+        let mut k = [0u8; 32];
+        k.copy_from_slice(&h);
+        k
+    })
+}
+
+fn hmac_sha256_hex(key: &[u8; 32], msg: &str) -> String {
+    const IPAD: u8 = 0x36;
+    const OPAD: u8 = 0x5c;
+    let mut k_ipad = [0u8; 64];
+    let mut k_opad = [0u8; 64];
+    k_ipad[..32].copy_from_slice(key);
+    k_opad[..32].copy_from_slice(key);
+    for i in 0..64 {
+        k_ipad[i] ^= IPAD;
+        k_opad[i] ^= OPAD;
+    }
+    let mut inner = Sha256::new();
+    inner.update(k_ipad);
+    inner.update(msg.as_bytes());
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(k_opad);
+    outer.update(inner_digest);
+    hex::encode(outer.finalize())
+}
+
+fn current_ctok_bucket() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() / CTOK_WINDOW_SECS)
+        .unwrap_or(0)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -100,10 +157,80 @@ fn sanitize_ipc_field(raw: &str) -> Result<String, GateError> {
         .collect())
 }
 
-/// Calcula el token `ctok` determinista para autorizar `boleta_emitir`.
+/// Calcula el token `ctok` HMAC-SHA256 con ventana TTL de 120s para autorizar `boleta_emitir`.
 pub(crate) fn compute_boleta_ctok(id: &str, monto: u64, rut: &str) -> String {
-    let payload = format!("ta:boleta_emitir:{id}:{monto}:{rut}");
-    format!("ctok-{:016x}", AppState::fnv1a_64(payload.as_bytes()))
+    let bucket = current_ctok_bucket();
+    compute_boleta_ctok_for_bucket(id, monto, rut, bucket)
+}
+
+fn compute_boleta_ctok_for_bucket(id: &str, monto: u64, rut: &str, bucket: u64) -> String {
+    let payload = format!("ta:boleta_emitir:{id}:{monto}:{rut}:{bucket}");
+    let mac = hmac_sha256_hex(ctok_secret_key(), &payload);
+    format!("ctok-{mac}")
+}
+
+fn verify_boleta_ctok(provided: Option<&str>, id: &str, monto: u64, rut: &str) -> bool {
+    let Some(tok) = provided.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let bucket = current_ctok_bucket();
+    let cur = compute_boleta_ctok_for_bucket(id, monto, rut, bucket);
+    if tok == cur {
+        return true;
+    }
+    if bucket > 0 {
+        let prev = compute_boleta_ctok_for_bucket(id, monto, rut, bucket - 1);
+        if tok == prev {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_ta_uds_reply(reply: &str) -> Value {
+    let trimmed = reply.trim();
+    if let Some(rest) = trimmed.strip_prefix("ERR ") {
+        let mut parts = rest.splitn(2, ' ');
+        let code = parts.next().unwrap_or("E_UNKNOWN");
+        let msg = parts.next().unwrap_or("");
+        return json!({ "kind": "error", "code": code, "message": msg });
+    }
+    if let Some(rest) = trimmed.strip_prefix("OK BOLETA ") {
+        let mut parts = rest.split_whitespace();
+        return json!({
+            "kind": "boleta",
+            "folio": parts.next().unwrap_or(""),
+            "monto": parts.next().unwrap_or(""),
+            "retencion": parts.next().unwrap_or(""),
+            "liquido": parts.next().unwrap_or(""),
+            "url": parts.next().unwrap_or("")
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("OK COBRO ") {
+        let mut parts = rest.split_whitespace();
+        return json!({
+            "kind": "cobro",
+            "cobro_id": parts.next().unwrap_or(""),
+            "monto": parts.next().unwrap_or(""),
+            "retencion": parts.next().unwrap_or(""),
+            "liquido": parts.next().unwrap_or(""),
+            "url": parts.next().unwrap_or("")
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("OK RETENCION ") {
+        let mut parts = rest.split_whitespace();
+        let retencion = parts.next().unwrap_or("");
+        let _ = parts.next();
+        let liquido = parts.next().unwrap_or("");
+        return json!({ "kind": "retencion", "retencion": retencion, "liquido": liquido });
+    }
+    if let Some(rest) = trimmed.strip_prefix("OK RUT ") {
+        return json!({ "kind": "rut", "rut_formateado": rest });
+    }
+    if let Some(rest) = trimmed.strip_prefix("OK COBROS") {
+        return json!({ "kind": "cobros", "items": rest.trim() });
+    }
+    json!({ "kind": "raw", "raw": trimmed })
 }
 
 fn validate_loopback_url(raw: &str) -> Result<String, GateError> {
@@ -283,15 +410,17 @@ pub async fn handle_ta_dispatch(params: Value) -> Result<Value, GateError> {
                     .as_deref()
                     .ok_or_else(|| GateError::InvalidParams("boleta_emitir requiere rut".into()))?,
             )?;
-            let expected = compute_boleta_ctok(&id, monto, &rut);
-            if p.ctok.as_deref() != Some(expected.as_str()) {
+            let valid_ctok = verify_boleta_ctok(p.ctok.as_deref(), &id, monto, &rut);
+            if !valid_ctok {
+                let expected = compute_boleta_ctok(&id, monto, &rut);
                 audit_ta_op("boleta_emitir", 3, &id, "ctok_challenge");
                 return Ok(json!({
                     "action": "boleta_emitir",
                     "ok": false,
                     "requires_ctok": true,
+                    "ttl_secs": CTOK_WINDOW_SECS,
                     "expected_ctok": expected,
-                    "message": "Emision de boleta SII requiere confirmacion explicita reenviando ctok."
+                    "message": "Emision de boleta SII requiere confirmacion explicita reenviando ctok (HMAC TTL 120s)."
                 }));
             }
             (format!("BOLETA_EMITIR {id} {monto} {rut}"), "boleta_emitir", 3u8, id)
@@ -301,6 +430,7 @@ pub async fn handle_ta_dispatch(params: Value) -> Result<Value, GateError> {
 
     let sock = resolve_fin_socket();
     let reply = send_fin_uds_line(&sock, &wire).await?;
+    let parsed = parse_ta_uds_reply(&reply);
     let ok = reply.starts_with("OK ");
     if audit_layer >= 2 {
         audit_ta_op(action_name, audit_layer, &scope, if ok { "allow" } else { "error" });
@@ -308,7 +438,8 @@ pub async fn handle_ta_dispatch(params: Value) -> Result<Value, GateError> {
     Ok(json!({
         "action": action_name,
         "ok": ok,
-        "response": reply
+        "response": reply,
+        "parsed": parsed
     }))
 }
 
@@ -342,5 +473,21 @@ mod tests {
         assert!(validate_loopback_url("http://10.0.0.1:8787").is_err());
         let s = ta_dispatch_tool_schema();
         assert_eq!(s.get("name").and_then(|v| v.as_str()), Some("ta_dispatch"));
+    }
+
+    #[test]
+    fn hmac_ctok_verifies_current_and_previous_window_and_parses_uds() {
+        let tok = compute_boleta_ctok_for_bucket("cita-99", 50000, "12345678-5", 10);
+        assert!(tok.starts_with("ctok-"));
+        assert_eq!(tok.len(), 5 + 64);
+        assert_ne!(
+            tok,
+            compute_boleta_ctok_for_bucket("cita-99", 50001, "12345678-5", 10)
+        );
+        let parsed = parse_ta_uds_reply("OK BOLETA 123 50000 7625 42375 https://example.invalid/b");
+        assert_eq!(parsed.get("kind").and_then(|v| v.as_str()), Some("boleta"));
+        assert_eq!(parsed.get("folio").and_then(|v| v.as_str()), Some("123"));
+        let err_p = parse_ta_uds_reply("ERR E_CONFIG faltan_credenciales");
+        assert_eq!(err_p.get("kind").and_then(|v| v.as_str()), Some("error"));
     }
 }

@@ -5,6 +5,7 @@
 //! aprobada) y programación/listado/cancelación de envíos diferidos.
 
 use nemo_core::error::GateError;
+use nemo_core::redact::redact_json_value;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::env;
@@ -17,6 +18,7 @@ const HTTP_TIMEOUT_SECS: u64 = 15;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WaDispatchAction {
+    Health,
     ListChats,
     GetHistory,
     SearchMessages,
@@ -243,6 +245,16 @@ pub async fn handle_wa_dispatch(params: Value) -> Result<Value, GateError> {
     let client = build_http_client()?;
 
     match req.action {
+        WaDispatchAction::Health => {
+            let resp = client
+                .get(format!("{base}/health"))
+                .send()
+                .await
+                .map_err(|e| GateError::DaemonUnreachable(format!("wa-silicio inaccesible: {e}")))?;
+            let mut parsed = parse_daemon_response(resp).await?;
+            redact_json_value(&mut parsed);
+            Ok(parsed)
+        }
         WaDispatchAction::ListChats => {
             let limit = req.limit.unwrap_or(20).clamp(1, 100);
             let resp = client

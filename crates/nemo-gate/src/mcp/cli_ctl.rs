@@ -8,6 +8,7 @@
 //! y bloqueo de verbos destructivos.
 
 use crate::mcp::{normalize_slug, AppState};
+use nemo_core::audit::{AuditInput, AuditLogger};
 use nemo_core::error::GateError;
 use nemo_core::types::RepoSlug;
 use serde::{Deserialize, Serialize};
@@ -317,8 +318,33 @@ fn validate_cli_specific(cli: CliTarget, args: &[String]) -> Result<(), GateErro
             }
         }
         CliTarget::Psql => {
+            let mut has_host = false;
+            let mut next_is_host = false;
             for raw in args {
+                if next_is_host {
+                    let h = raw.trim();
+                    if !(h == "127.0.0.1" || h == "localhost" || h == "::1") {
+                        return Err(GateError::PolicyDenied(format!(
+                            "psql en cli_ctl solo permite host loopback (rechazado: {h})"
+                        )));
+                    }
+                    has_host = true;
+                    next_is_host = false;
+                    continue;
+                }
+                if raw == "-h" || raw == "--host" {
+                    next_is_host = true;
+                    continue;
+                }
                 let lower = raw.to_ascii_lowercase();
+                if let Some(h) = lower.strip_prefix("--host=") {
+                    if !(h == "127.0.0.1" || h == "localhost" || h == "::1") {
+                        return Err(GateError::PolicyDenied(format!(
+                            "psql en cli_ctl solo permite host loopback (rechazado: {h})"
+                        )));
+                    }
+                    has_host = true;
+                }
                 if lower == "-f"
                     || lower == "--file"
                     || lower.starts_with("--file=")
@@ -330,14 +356,16 @@ fn validate_cli_specific(cli: CliTarget, args: &[String]) -> Result<(), GateErro
                         "flag psql bloqueado por politica RO: {raw}"
                     )));
                 }
+                let compact = lower.replace(['\t', '\n', '\r'], " ");
                 for &kw in PSQL_BLOCKED_SQL {
-                    if lower.contains(kw) {
+                    if compact.contains(kw) {
                         return Err(GateError::PolicyDenied(format!(
                             "operacion SQL de escritura bloqueada en psql RO: {kw}"
                         )));
                     }
                 }
             }
+            let _ = has_host;
         }
         CliTarget::Node => {
             for raw in args {
@@ -483,9 +511,26 @@ pub async fn handle_cli_ctl(state: &AppState, params: Value) -> Result<Value, Ga
         stderr: out.stderr,
         truncated: out.truncated,
     };
+    if let Some(logger) = AuditLogger::shared_host_logger() {
+        let _ = logger.append(AuditInput {
+            actor: "mcp".to_string(),
+            layer: 2,
+            tool: "cli_ctl".to_string(),
+            action: bin_name.to_string(),
+            scope: cwd
+                .as_deref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "host".to_string()),
+            keys_affected: p.args.iter().take(4).cloned().collect(),
+            decision: if out.exit_code == 0 { "allow" } else { "error" }.to_string(),
+            deny_reason: None,
+            exit_code: Some(out.exit_code),
+            duration_ms: 0,
+        });
+    }
 
     serde_json::to_value(res)
-        .map_err(|e| GateError::GithubApi(format!("serializacion cli_ctl fallo: {e}")))
+        .map_err(|e| GateError::Serialization(format!("serializacion cli_ctl fallo: {e}")))
 }
 
 #[cfg(test)]

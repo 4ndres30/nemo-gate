@@ -17,8 +17,11 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
+
+static SELF_RESTART_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const CMD_TIMEOUT_SECS: u64 = 30;
 const ALLOWED_USER_UNITS: &[&str] = &[
@@ -26,6 +29,7 @@ const ALLOWED_USER_UNITS: &[&str] = &[
     "ta-silicio",
     "silicio-brain",
     "silicio-voice",
+    "silicio-stt",
     "silicio-hub",
     "silicio-tunnel",
     "wa-silicio",
@@ -45,6 +49,11 @@ const ALLOWED_RELEASE_BINS: &[&str] = &[
     "mp-silicio",
     "silicio-brain",
     "silicio-hub",
+    "wa-nemo-bot",
+    "wa-silicio-ui",
+    "gcal-silicio",
+    "gdrive-silicio",
+    "silicio-voice",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +73,8 @@ pub enum HostCmdAction {
     ServiceStop,
     ServiceRestart,
     ServiceReload,
+    ServiceEnable,
+    ServiceDisable,
     InstallReleaseBin,
     GitStatus,
     GitDiff,
@@ -154,6 +165,8 @@ pub fn host_cmd_tool_schema() -> Value {
                         "service_stop",
                         "service_restart",
                         "service_reload",
+                        "service_enable",
+                        "service_disable",
                         "install_release_bin",
                         "git_status",
                         "git_diff",
@@ -218,7 +231,11 @@ fn validate_unit(unit: Option<&str>, allow_ro_system: bool) -> Result<UnitTarget
     )))
 }
 
-fn install_binary_atomic(src: &Path, dst_dir: &Path, bin_name: &str) -> Result<(PathBuf, String, usize), GateError> {
+fn validate_elf_and_install_atomic(
+    src: &Path,
+    dst_dir: &Path,
+    bin_name: &str,
+) -> Result<(PathBuf, String, usize, Option<String>), GateError> {
     if !ALLOWED_RELEASE_BINS.contains(&bin_name) {
         return Err(GateError::PolicyDenied(format!(
             "bin_name no permitido para install_release_bin: {bin_name}"
@@ -227,12 +244,34 @@ fn install_binary_atomic(src: &Path, dst_dir: &Path, bin_name: &str) -> Result<(
     let bytes = fs::read(src).map_err(|e| {
         GateError::GateBuildFail(format!("no se pudo leer binario {}: {e}", src.display()))
     })?;
-    if bytes.is_empty() {
-        return Err(GateError::GateBuildFail("binario release vacio".into()));
+    if bytes.len() < 4 || &bytes[..4] != b"\x7fELF" {
+        return Err(GateError::GateBuildFail(format!(
+            "preflight ELF fallo en {}: cabecera invalida",
+            src.display()
+        )));
     }
     fs::create_dir_all(dst_dir).map_err(|e| {
         GateError::GitExec(format!("no se pudo crear {}: {e}", dst_dir.display()))
     })?;
+    let dst = dst_dir.join(bin_name);
+    let prev_backup = if dst.is_file() {
+        let prev_path = dst_dir.join(format!("{bin_name}.prev"));
+        if let Ok(prev_bytes) = fs::read(&dst) {
+            let prev_tmp = dst_dir.join(format!(".{bin_name}.prev.tmp.{}", std::process::id()));
+            if fs::write(&prev_tmp, &prev_bytes).is_ok() {
+                let _ = fs::set_permissions(&prev_tmp, fs::Permissions::from_mode(0o755));
+                let _ = fs::rename(&prev_tmp, &prev_path);
+                Some(prev_path.to_string_lossy().into_owned())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let tmp = dst_dir.join(format!(".{bin_name}.tmp.{}", std::process::id()));
     let mut f = OpenOptions::new()
         .write(true)
@@ -250,17 +289,16 @@ fn install_binary_atomic(src: &Path, dst_dir: &Path, bin_name: &str) -> Result<(
         let _ = fs::remove_file(&tmp);
         GateError::GitExec(format!("error permisos 0755: {e}"))
     })?;
-    let dst = dst_dir.join(bin_name);
     fs::rename(&tmp, &dst).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         GateError::GitExec(format!("error rename anti-ETXTBSY {}: {e}", dst.display()))
     })?;
     let digest = Sha256::digest(&bytes);
-    Ok((dst, hex::encode(digest), bytes.len()))
+    Ok((dst, hex::encode(digest), bytes.len(), prev_backup))
 }
 
 fn audit_host_op(action: &str, scope: &str, ok: bool, detail: Option<String>) {
-    if let Some(logger) = AuditLogger::default_host_logger() {
+    if let Some(logger) = AuditLogger::shared_host_logger() {
         let _ = logger.append(AuditInput {
             actor: "mcp".to_string(),
             layer: 2,
@@ -421,16 +459,41 @@ pub async fn handle_host_cmd(state: &AppState, params: Value) -> Result<Value, G
                 truncated,
             })
         }
+        HostCmdAction::ServiceEnable | HostCmdAction::ServiceDisable => {
+            let UnitTarget::User(unit) = validate_unit(p.unit.as_deref(), false)? else {
+                return Err(GateError::PolicyDenied("unidad solo lectura".into()));
+            };
+            let is_disable = matches!(p.action, HostCmdAction::ServiceDisable);
+            if is_disable && unit == "nemo-gate" {
+                return Err(GateError::PolicyDenied(
+                    "prohibido deshabilitar nemo-gate (anti-autobloqueo)".into(),
+                ));
+            }
+            let subcmd = if is_disable { "disable" } else { "enable" };
+            let args = vec!["--user".into(), subcmd.into(), unit.into()];
+            let (code, stdout, stderr, truncated) =
+                run_argv("/usr/bin/systemctl", &args, None, None).await?;
+            audit_host_op(subcmd, unit, code == 0, None);
+            serialize_result(HostCmdResult {
+                action: if is_disable { "service_disable" } else { "service_enable" },
+                ok: code == 0,
+                exit_code: code,
+                stdout,
+                stderr,
+                truncated,
+            })
+        }
         HostCmdAction::ServiceRestart => {
             let UnitTarget::User(unit) = validate_unit(p.unit.as_deref(), false)? else {
                 return Err(GateError::PolicyDenied("unidad solo lectura".into()));
             };
             if unit == "nemo-gate" {
-                let ts = SystemTime::now()
+                let ts_ms = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs())
+                    .map(|d| d.as_millis())
                     .unwrap_or(0);
-                let transient = format!("nemo-gate-self-restart-{ts}");
+                let seq = SELF_RESTART_SEQ.fetch_add(1, Ordering::Relaxed);
+                let transient = format!("nemo-gate-self-restart-{ts_ms}-{seq}");
                 let args = vec![
                     "--user".into(),
                     "--on-active=1s".into(),
@@ -486,7 +549,8 @@ pub async fn handle_host_cmd(state: &AppState, params: Value) -> Result<Value, G
             let home = env::var("HOME")
                 .map_err(|_| GateError::PolicyDenied("HOME no definido".into()))?;
             let dst_dir = PathBuf::from(home).join(".local/bin");
-            let (dst, sha256, bytes) = install_binary_atomic(&src, &dst_dir, bin_name)?;
+            let (dst, sha256, bytes, prev_backup) =
+                validate_elf_and_install_atomic(&src, &dst_dir, bin_name)?;
             audit_host_op(
                 "install_release_bin",
                 bin_name,
@@ -497,7 +561,13 @@ pub async fn handle_host_cmd(state: &AppState, params: Value) -> Result<Value, G
                 action: "install_release_bin",
                 ok: true,
                 exit_code: 0,
-                stdout: format!("installed={} bytes={} sha256={}", dst.display(), bytes, sha256),
+                stdout: format!(
+                    "installed={} bytes={} sha256={} prev={}",
+                    dst.display(),
+                    bytes,
+                    sha256,
+                    prev_backup.unwrap_or_else(|| "none".to_string())
+                ),
                 stderr: String::new(),
                 truncated: false,
             })
@@ -525,11 +595,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unit_allowlist_covers_14_user_units_and_ta_finance_ro_only() {
-        assert_eq!(ALLOWED_USER_UNITS.len(), 14);
+    fn unit_allowlist_covers_15_user_units_and_ta_finance_ro_only() {
+        assert_eq!(ALLOWED_USER_UNITS.len(), 15);
         assert_eq!(
-            validate_unit(Some("silicio-hub"), false).ok(),
-            Some(UnitTarget::User("silicio-hub"))
+            validate_unit(Some("silicio-stt"), false).ok(),
+            Some(UnitTarget::User("silicio-stt"))
         );
         assert_eq!(
             validate_unit(Some("ta-finance-worker.service"), true).ok(),
@@ -547,27 +617,41 @@ mod tests {
         let src = dir.join("nemo-gate");
         let dst_dir = dir.join("bin");
         assert!(fs::create_dir_all(&dir).is_ok());
-        assert!(fs::write(&src, b"ELF_FAKE_BIN_V2").is_ok());
+        let mut elf_v1 = b"\x7fELF".to_vec();
+        elf_v1.extend_from_slice(b"_V1_OLD");
+        let mut elf_v2 = b"\x7fELF".to_vec();
+        elf_v2.extend_from_slice(b"_V2_NEW");
+        assert!(fs::create_dir_all(&dst_dir).is_ok());
+        assert!(fs::write(dst_dir.join("nemo-gate"), &elf_v1).is_ok());
+        assert!(fs::write(&src, &elf_v2).is_ok());
 
-        let res = install_binary_atomic(&src, &dst_dir, "nemo-gate");
+        let res = validate_elf_and_install_atomic(&src, &dst_dir, "nemo-gate");
         assert!(res.is_ok());
-        if let Ok((dst, sha, bytes)) = res {
-            assert_eq!(bytes, 15);
+        if let Ok((dst, sha, bytes, prev)) = res {
+            assert_eq!(bytes, elf_v2.len());
             assert_eq!(sha.len(), 64);
-            assert_eq!(fs::read(&dst).ok().as_deref(), Some(b"ELF_FAKE_BIN_V2".as_slice()));
+            assert!(prev.is_some());
+            assert_eq!(fs::read(&dst).ok().as_deref(), Some(elf_v2.as_slice()));
+            assert_eq!(
+                fs::read(dst_dir.join("nemo-gate.prev")).ok().as_deref(),
+                Some(elf_v1.as_slice())
+            );
         }
-        assert!(install_binary_atomic(&src, &dst_dir, "sh").is_err());
+        let non_elf = dir.join("bad");
+        assert!(fs::write(&non_elf, b"NOT_ELF").is_ok());
+        assert!(validate_elf_and_install_atomic(&non_elf, &dst_dir, "nemo-gate").is_err());
+        assert!(validate_elf_and_install_atomic(&src, &dst_dir, "sh").is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn host_cmd_schema_exposes_all_23_actions() {
+    fn host_cmd_schema_exposes_all_25_actions() {
         let s = host_cmd_tool_schema();
         assert_eq!(s.get("name").and_then(|v| v.as_str()), Some("host_cmd"));
         let actions = s
             .pointer("/inputSchema/properties/action/enum")
             .and_then(|v| v.as_array())
             .map(Vec::len);
-        assert_eq!(actions, Some(23));
+        assert_eq!(actions, Some(25));
     }
 }

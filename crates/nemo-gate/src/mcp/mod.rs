@@ -45,8 +45,24 @@ use serde_json::Value;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::sync::{oneshot, Mutex, Semaphore};
+
+static SHARED_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+/// Cliente HTTP compartido para puentes loopback/HTTPS con timeout acotado.
+pub(crate) fn shared_http_client() -> Result<reqwest::Client, GateError> {
+    if let Some(c) = SHARED_HTTP_CLIENT.get() {
+        return Ok(c.clone());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| GateError::DaemonUnreachable(format!("cliente HTTP compartido fallo: {e}")))?;
+    let _ = SHARED_HTTP_CLIENT.set(client.clone());
+    Ok(client)
+}
 
 pub const POLICY_PATH: &str = "policy.yaml";
 
