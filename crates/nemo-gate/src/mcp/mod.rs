@@ -5,6 +5,7 @@
 //! ping, tools/list y tools/call. Nada se imprime en stdout al arrancar.
 
 mod cli_ctl;
+mod env_manage;
 pub(crate) mod file_edit;
 mod fs_tools;
 mod gates;
@@ -15,12 +16,14 @@ mod host_run;
 mod host_status;
 mod local_gate;
 mod meta_graph;
-mod wa_dispatch;
+mod mp_dispatch;
 mod opencode;
 mod policy_manage;
 pub(crate) mod proc_util;
 mod sandbox;
 mod schema;
+mod ta_dispatch;
+mod wa_dispatch;
 #[cfg(test)]
 mod tests;
 
@@ -189,6 +192,9 @@ impl AppState {
                 schemas.push(file_edit::file_edit_tool_schema());
                 schemas.push(host_run::host_run_tool_schema());
                 schemas.push(host_inspect::host_inspect_tool_schema());
+                schemas.push(env_manage::env_manage_tool_schema());
+                schemas.push(mp_dispatch::mp_dispatch_tool_schema());
+                schemas.push(ta_dispatch::ta_dispatch_tool_schema());
                 Some(to_value(serde_json::json!({ "tools": schemas }))?)
             }
             "tools/call" => Some(self.handle_tool_call(params).await?),
@@ -227,6 +233,9 @@ impl AppState {
             "file_edit" => Some(file_edit::handle_file_edit(self, params).await?),
             "host_run" => Some(host_run::handle_host_run(self, params).await?),
             "host_inspect" => Some(host_inspect::handle_host_inspect(params).await?),
+            "env_manage" => Some(env_manage::handle_env_manage(params).await?),
+            "mp_dispatch" => Some(mp_dispatch::handle_mp_dispatch(params).await?),
+            "ta_dispatch" => Some(ta_dispatch::handle_ta_dispatch(params).await?),
             _ => {
                 if is_notification {
                     None
@@ -300,6 +309,9 @@ impl AppState {
             "file_edit" => file_edit::handle_file_edit(self, arguments).await,
             "host_run" => host_run::handle_host_run(self, arguments).await,
             "host_inspect" => host_inspect::handle_host_inspect(arguments).await,
+            "env_manage" => env_manage::handle_env_manage(arguments).await,
+            "mp_dispatch" => mp_dispatch::handle_mp_dispatch(arguments).await,
+            "ta_dispatch" => ta_dispatch::handle_ta_dispatch(arguments).await,
             _ => {
                 return Err(GateError::PolicyDenied(format!(
                     "herramienta desconocida: {name}"

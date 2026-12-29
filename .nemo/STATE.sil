@@ -1,12 +1,12 @@
 @state
 format = sil/1
 repo = 4ndres30/nemo-gate
-phase = L4_DONE
-next_phase = L5_ENV_AND_DISPATCH
+phase = L5_DONE
+next_phase = L6_CLOSURE_E2E
 host = LENOVO_80SX
-tools_mcp = 36/38
-tests = 152/152
+tools_mcp = 38/38
+tests = 158/158
 clippy = 0_warnings
 gitleaks = 0_leaks
-last_lote = L4 (host_run bwrap net=false, host_inspect RO, systemd 14u+ta-finance-worker RO, install_release_bin anti-ETXTBSY, systemd-run self-restart)
-next_lote = L5 (env_manage ciego 4 scopes 0600, mp_dispatch :8791, ta_dispatch :8787+UDS ta-fin.sock ctok, cli_ctl extendido)
+last_lote = L5 (env_manage ciego 4 scopes 0600, mp_dispatch :8791 GAP-1, ta_dispatch :8787+UDS ta-fin.sock ctok GAP-2, cli_ctl extendido pnpm/node/psql/tailscale/wrangler/docker RO)
+next_lote = L6 (CI gate 38 tools <=15360B, scripts/gate.sh exit 0, install_release_bin y self-restart en LENOVO 80SX)

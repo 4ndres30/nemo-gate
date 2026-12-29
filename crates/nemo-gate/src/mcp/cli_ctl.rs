@@ -1,8 +1,11 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! Ejecutor controlado sin shell (`no_shell=true`, `argv` puro) para CLIs del host:
-//! `inventory`, `supabase`, `gam`, `gcloud`, `cloudflared`, `wrangler`, `gh`, `docker`, `gitleaks`.
-//! Aplica resolucion determinista de binarios, redaccion de secretos y bloqueo de verbos destructivos.
+//! `inventory`, `supabase`, `gam`, `gcloud`, `cloudflared`, `wrangler`, `gh`,
+//! `docker`, `gitleaks`, `tailscale`, `pnpm`, `node`, `psql`.
+//! Aplica resolucion determinista de binarios, redaccion de secretos, endurecimiento
+//! especifico por CLI (RO en docker/psql/tailscale, bloqueo eval en node y secret en wrangler)
+//! y bloqueo de verbos destructivos.
 
 use crate::mcp::{normalize_slug, AppState};
 use nemo_core::error::GateError;
@@ -46,6 +49,39 @@ const BLOCKED_FLAGS: &[&str] = &[
     "--network=host",
 ];
 
+const DOCKER_RO_SUBCMDS: &[&str] = &[
+    "ps", "images", "inspect", "logs", "stats", "info", "version", "top", "port", "diff",
+    "history", "events",
+];
+
+const TAILSCALE_RO_SUBCMDS: &[&str] = &[
+    "status", "ip", "ping", "netcheck", "version", "whois", "dns",
+];
+
+const PSQL_BLOCKED_SQL: &[&str] = &[
+    "insert ", "update ", "delete ", "drop ", "alter ", "create ", "truncate ", "grant ",
+    "revoke ", "copy ", "vacuum", "set role", "reset role", "do ", "call ", "\\!", "\\copy",
+];
+
+const NODE_BLOCKED_FLAGS: &[&str] = &[
+    "-e",
+    "--eval",
+    "-p",
+    "--print",
+    "-i",
+    "--interactive",
+    "--inspect",
+    "--inspect-brk",
+    "-r",
+    "--require",
+    "--import",
+    "--loader",
+];
+
+const WRANGLER_BLOCKED_SUBCMDS: &[&str] = &["secret", "login", "rollback", "r2"];
+
+const PNPM_BLOCKED_SUBCMDS: &[&str] = &["dlx", "publish", "login", "config", "setup", "self-update"];
+
 const INVENTORY_BINS: &[&str] = &[
     "supabase",
     "gam",
@@ -56,6 +92,8 @@ const INVENTORY_BINS: &[&str] = &[
     "docker",
     "gitleaks",
     "psql",
+    "pnpm",
+    "node",
     "sccache",
     "cargo-nextest",
     "rg",
@@ -80,6 +118,9 @@ pub enum CliTarget {
     Docker,
     Gitleaks,
     Tailscale,
+    Pnpm,
+    Node,
+    Psql,
 }
 
 impl CliTarget {
@@ -95,6 +136,9 @@ impl CliTarget {
             Self::Docker => "docker",
             Self::Gitleaks => "gitleaks",
             Self::Tailscale => "tailscale",
+            Self::Pnpm => "pnpm",
+            Self::Node => "node",
+            Self::Psql => "psql",
         }
     }
 }
@@ -135,7 +179,7 @@ pub struct CliCtlResult {
 pub fn cli_ctl_tool_schema() -> Value {
     serde_json::json!({
         "name": "cli_ctl",
-        "description": "Ejecutor controlado sin shell para CLIs del host (inventory, supabase, gam, gcloud, cloudflared, wrangler, gh, docker, gitleaks, tailscale) con redaccion de secretos y bloqueo de subcomandos destructivos",
+        "description": "Ejecutor controlado sin shell para CLIs del host (inventory, supabase, gam, gcloud, cloudflared, wrangler, gh, docker RO, gitleaks, tailscale RO, pnpm, node, psql RO) con redaccion de secretos.",
         "inputSchema": {
             "type": "object",
             "required": ["cli"],
@@ -152,7 +196,10 @@ pub fn cli_ctl_tool_schema() -> Value {
                         "gh",
                         "docker",
                         "gitleaks",
-                        "tailscale"
+                        "tailscale",
+                        "pnpm",
+                        "node",
+                        "psql"
                     ]
                 },
                 "args": {
@@ -173,6 +220,7 @@ fn candidate_search_dirs() -> Vec<PathBuf> {
     if let Ok(home) = std::env::var("HOME") {
         let h = PathBuf::from(home);
         dirs.push(h.join(".local/bin"));
+        dirs.push(h.join(".local/share/pnpm"));
         dirs.push(h.join(".cargo/bin"));
         dirs.push(h.join(".opencode/bin"));
     }
@@ -251,6 +299,82 @@ fn validate_args(args: &[String]) -> Result<(), GateError> {
     Ok(())
 }
 
+fn validate_cli_specific(cli: CliTarget, args: &[String]) -> Result<(), GateError> {
+    let first = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+    match cli {
+        CliTarget::Docker => {
+            if !DOCKER_RO_SUBCMDS.contains(&first.as_str()) {
+                return Err(GateError::PolicyDenied(format!(
+                    "docker en cli_ctl es solo lectura; subcomando bloqueado: {first}"
+                )));
+            }
+        }
+        CliTarget::Tailscale => {
+            if !TAILSCALE_RO_SUBCMDS.contains(&first.as_str()) {
+                return Err(GateError::PolicyDenied(format!(
+                    "tailscale en cli_ctl es solo lectura; subcomando bloqueado: {first}"
+                )));
+            }
+        }
+        CliTarget::Psql => {
+            for raw in args {
+                let lower = raw.to_ascii_lowercase();
+                if lower == "-f"
+                    || lower == "--file"
+                    || lower.starts_with("--file=")
+                    || lower == "-o"
+                    || lower == "--output"
+                    || lower.starts_with("--output=")
+                {
+                    return Err(GateError::PolicyDenied(format!(
+                        "flag psql bloqueado por politica RO: {raw}"
+                    )));
+                }
+                for &kw in PSQL_BLOCKED_SQL {
+                    if lower.contains(kw) {
+                        return Err(GateError::PolicyDenied(format!(
+                            "operacion SQL de escritura bloqueada en psql RO: {kw}"
+                        )));
+                    }
+                }
+            }
+        }
+        CliTarget::Node => {
+            for raw in args {
+                let lower = raw.to_ascii_lowercase();
+                for &flag in NODE_BLOCKED_FLAGS {
+                    if lower == flag || lower.starts_with(&format!("{flag}=")) {
+                        return Err(GateError::PolicyDenied(format!(
+                            "flag node bloqueado por politica: {raw}"
+                        )));
+                    }
+                }
+            }
+        }
+        CliTarget::Wrangler => {
+            if WRANGLER_BLOCKED_SUBCMDS.contains(&first.as_str()) {
+                return Err(GateError::PolicyDenied(format!(
+                    "subcomando wrangler bloqueado por politica: {first}"
+                )));
+            }
+            for raw in args {
+                if raw.eq_ignore_ascii_case("secret") {
+                    return Err(GateError::PolicyDenied(
+                        "wrangler secret bloqueado en cli_ctl".to_string(),
+                    ));
+                }
+            }
+        }
+        CliTarget::Pnpm if PNPM_BLOCKED_SUBCMDS.contains(&first.as_str()) => {
+            return Err(GateError::PolicyDenied(format!(
+                "subcomando pnpm bloqueado por politica: {first}"
+            )));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 fn redact_secrets(input: &str) -> String {
     nemo_core::redact::redact_text(input).into_owned()
@@ -302,6 +426,7 @@ pub async fn handle_cli_ctl(state: &AppState, params: Value) -> Result<Value, Ga
     }
 
     validate_args(&p.args)?;
+    validate_cli_specific(p.cli, &p.args)?;
     let bin_name = p.cli.as_str();
     let bin_path = resolve_cli_binary(bin_name).ok_or_else(|| {
         GateError::PolicyDenied(format!(
@@ -316,13 +441,26 @@ pub async fn handle_cli_ctl(state: &AppState, params: Value) -> Result<Value, Ga
 
     let mut cmd = Command::new(&bin_path);
     cmd.env_clear();
-    for key in ["HOME", "USER", "LANG", "LC_ALL", "TERM", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR"] {
+    for key in [
+        "HOME",
+        "USER",
+        "LANG",
+        "LC_ALL",
+        "TERM",
+        "TMPDIR",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_RUNTIME_DIR",
+    ] {
         if let Ok(val) = std::env::var(key) {
             cmd.env(key, val);
         }
     }
-    cmd.args(&p.args)
-        .env("PATH", build_child_path());
+    if p.cli == CliTarget::Psql {
+        cmd.env("PGOPTIONS", "-c default_transaction_read_only=on");
+    }
+    cmd.args(&p.args).env("PATH", build_child_path());
     if let Some(dir) = cwd.as_deref() {
         cmd.current_dir(dir);
     }
@@ -363,6 +501,29 @@ mod tests {
         assert!(validate_args(&["run".to_string(), "--privileged".to_string()]).is_err());
         assert!(validate_args(&["push".to_string(), "--force".to_string()]).is_err());
         assert!(validate_args(&["status\nrm".to_string()]).is_err());
+    }
+
+    #[test]
+    fn enforces_cli_specific_hardening() {
+        assert!(validate_cli_specific(CliTarget::Docker, &["run".into(), "alpine".into()]).is_err());
+        assert!(validate_cli_specific(CliTarget::Docker, &["exec".into(), "c1".into()]).is_err());
+        assert!(validate_cli_specific(CliTarget::Docker, &["ps".into()]).is_ok());
+
+        assert!(validate_cli_specific(CliTarget::Tailscale, &["up".into()]).is_err());
+        assert!(validate_cli_specific(CliTarget::Tailscale, &["status".into()]).is_ok());
+
+        assert!(validate_cli_specific(CliTarget::Psql, &["-c".into(), "DELETE FROM users".into()]).is_err());
+        assert!(validate_cli_specific(CliTarget::Psql, &["-f".into(), "evil.sql".into()]).is_err());
+        assert!(validate_cli_specific(CliTarget::Psql, &["-c".into(), "SELECT now()".into()]).is_ok());
+
+        assert!(validate_cli_specific(CliTarget::Node, &["-e".into(), "process.exit(1)".into()]).is_err());
+        assert!(validate_cli_specific(CliTarget::Node, &["--version".into()]).is_ok());
+
+        assert!(validate_cli_specific(CliTarget::Wrangler, &["secret".into(), "put".into()]).is_err());
+        assert!(validate_cli_specific(CliTarget::Wrangler, &["whoami".into()]).is_ok());
+
+        assert!(validate_cli_specific(CliTarget::Pnpm, &["dlx".into(), "pkg".into()]).is_err());
+        assert!(validate_cli_specific(CliTarget::Pnpm, &["--version".into()]).is_ok());
     }
 
     #[test]
