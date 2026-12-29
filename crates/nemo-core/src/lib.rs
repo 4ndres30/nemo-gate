@@ -7,6 +7,7 @@ pub mod error;
 pub mod git_cli;
 pub mod index;
 pub mod policy;
+mod policy_search;
 pub mod redact;
 pub mod types;
 

@@ -4,6 +4,7 @@
 //! compartidas anti-symlink `O_NOFOLLOW` + escritura atomica para `file_read`/`file_write`.
 
 use super::{normalize_slug, AppState};
+use base64::Engine;
 use nemo_core::audit::{AuditInput, AuditLogger};
 use nemo_core::error::GateError;
 use nemo_core::types::RepoSlug;
@@ -136,7 +137,11 @@ struct FileEditParams {
     #[serde(default)]
     old_text: Option<String>,
     #[serde(default)]
+    old_text_base64: Option<String>,
+    #[serde(default)]
     new_text: Option<String>,
+    #[serde(default)]
+    new_text_base64: Option<String>,
     #[serde(default)]
     replace_all: bool,
     #[serde(default)]
@@ -150,7 +155,7 @@ struct FileEditParams {
 pub fn file_edit_tool_schema() -> Value {
     serde_json::json!({
         "name": "file_edit",
-        "description": "Edicion atomica de archivos en repos permitidos (patch search-replace, delete, move) con CAS FNV-1a y proteccion anti-symlink O_NOFOLLOW",
+        "description": "Edicion atomica de archivos (patch texto/base64, delete, move) con CAS FNV-1a y anti-symlink O_NOFOLLOW",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -158,7 +163,9 @@ pub fn file_edit_tool_schema() -> Value {
                 "action": { "type": "string", "enum": ["patch", "delete", "move"] },
                 "path": { "type": "string" },
                 "old_text": { "type": "string" },
+                "old_text_base64": { "type": "string" },
                 "new_text": { "type": "string" },
+                "new_text_base64": { "type": "string" },
                 "replace_all": { "type": "boolean" },
                 "dest_path": { "type": "string" },
                 "overwrite": { "type": "boolean" },
@@ -168,6 +175,48 @@ pub fn file_edit_tool_schema() -> Value {
             "additionalProperties": false
         }
     })
+}
+
+fn decode_utf8_base64(raw: &str, field: &str) -> Result<String, GateError> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(raw.trim())
+        .map_err(|e| GateError::InvalidParams(format!("{field} base64 invalido: {e}")))?;
+    String::from_utf8(bytes)
+        .map_err(|_| GateError::InvalidParams(format!("{field} debe decodificar a UTF-8 valido")))
+}
+
+fn resolve_patch_texts(
+    old_text: Option<&str>,
+    old_text_base64: Option<&str>,
+    new_text: Option<&str>,
+    new_text_base64: Option<&str>,
+) -> Result<(String, String), GateError> {
+    let resolved_old = match (old_text, old_text_base64) {
+        (Some(_), Some(_)) => {
+            return Err(GateError::InvalidParams(
+                "especifica solo old_text o old_text_base64, no ambos".into(),
+            ));
+        }
+        (Some(s), None) => s.to_string(),
+        (None, Some(b64)) => decode_utf8_base64(b64, "old_text_base64")?,
+        (None, None) => String::new(),
+    };
+    if resolved_old.is_empty() {
+        return Err(GateError::InvalidParams(
+            "patch requiere old_text o old_text_base64 no vacio".to_string(),
+        ));
+    }
+    let resolved_new = match (new_text, new_text_base64) {
+        (Some(_), Some(_)) => {
+            return Err(GateError::InvalidParams(
+                "especifica solo new_text o new_text_base64, no ambos".into(),
+            ));
+        }
+        (Some(s), None) => s.to_string(),
+        (None, Some(b64)) => decode_utf8_base64(b64, "new_text_base64")?,
+        (None, None) => String::new(),
+    };
+    Ok((resolved_old, resolved_new))
 }
 
 fn audit_file_edit(action: &str, repo: &str, paths: Vec<String>) {
@@ -220,17 +269,16 @@ pub async fn handle_file_edit(state: &AppState, params: Value) -> Result<Value, 
 
     let res = match p.action {
         FileEditAction::Patch => {
-            let old_text = p.old_text.as_deref().unwrap_or("");
-            if old_text.is_empty() {
-                return Err(GateError::InvalidParams(
-                    "patch requiere old_text no vacio".to_string(),
-                ));
-            }
-            let new_text = p.new_text.as_deref().unwrap_or("");
+            let (old_text, new_text) = resolve_patch_texts(
+                p.old_text.as_deref(),
+                p.old_text_base64.as_deref(),
+                p.new_text.as_deref(),
+                p.new_text_base64.as_deref(),
+            )?;
             let src_str = String::from_utf8(cur_bytes).map_err(|_| {
                 GateError::InvalidParams("patch solo admite archivos UTF-8 validos".to_string())
             })?;
-            let count = src_str.matches(old_text).count();
+            let count = src_str.matches(&old_text).count();
             if count == 0 {
                 return Err(GateError::InvalidParams(
                     "old_text no encontrado en el archivo".to_string(),
@@ -242,9 +290,9 @@ pub async fn handle_file_edit(state: &AppState, params: Value) -> Result<Value, 
                 )));
             }
             let updated = if p.replace_all {
-                src_str.replace(old_text, new_text)
+                src_str.replace(&old_text, &new_text)
             } else {
-                src_str.replacen(old_text, new_text, 1)
+                src_str.replacen(&old_text, &new_text, 1)
             };
             let new_hash = write_atomic_nofollow(root_path, &norm_path, updated.as_bytes())?;
             audit_file_edit("patch", &slug_str, vec![norm_path.clone()]);
@@ -356,5 +404,20 @@ mod tests {
                 Some("src/lib.rs")
             );
         }
+    }
+
+    #[test]
+    fn resolve_patch_texts_supports_base64_and_rejects_conflict() {
+        let old_b64 = base64::engine::general_purpose::STANDARD.encode("port = 8787");
+        let new_b64 = base64::engine::general_purpose::STANDARD.encode("port = 8788");
+        let resolved = resolve_patch_texts(None, Some(&old_b64), None, Some(&new_b64));
+        assert_eq!(
+            resolved.ok(),
+            Some(("port = 8787".to_string(), "port = 8788".to_string()))
+        );
+        assert!(resolve_patch_texts(Some("a"), Some(&old_b64), Some("b"), None).is_err());
+        assert!(resolve_patch_texts(Some("a"), None, Some("b"), Some(&new_b64)).is_err());
+        assert!(resolve_patch_texts(None, Some("!!!not_b64!!!"), Some("b"), None).is_err());
+        assert!(resolve_patch_texts(None, None, Some("b"), None).is_err());
     }
 }

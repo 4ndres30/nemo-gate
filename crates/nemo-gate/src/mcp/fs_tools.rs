@@ -19,7 +19,7 @@ use std::path::Path;
 impl AppState {
     pub(super) async fn tool_repo_tree(&self, params: Value) -> Result<Value, GateError> {
         let p: RepoTreeParams = from_value(params).map_err(|error| {
-            GateError::GithubApi(format!("parametros repo_tree invalidos: {error}"))
+            GateError::InvalidParams(format!("parametros repo_tree invalidos: {error}"))
         })?;
         let slug_str = normalize_slug(&p.repo);
         let slug = RepoSlug::new(&slug_str).map_err(|error| {
@@ -69,7 +69,7 @@ impl AppState {
 
     pub(super) async fn tool_file_read(&self, params: Value) -> Result<Value, GateError> {
         let p: FileReadParams = from_value(params).map_err(|error| {
-            GateError::GithubApi(format!("parametros file_read invalidos: {error}"))
+            GateError::InvalidParams(format!("parametros file_read invalidos: {error}"))
         })?;
         let slug_str = normalize_slug(&p.repo);
         let slug = RepoSlug::new(&slug_str).map_err(|error| {
@@ -83,17 +83,20 @@ impl AppState {
         if let Some(repo_root) = policy.local_path(&slug) {
             let root_path = Path::new(repo_root);
             if root_path.is_dir() {
-                reject_symlink_ancestors(root_path, &p.path)?;
-                let canonical = policy.resolve_safe_path(root_path, &p.path)?;
+                let canonical_root = root_path.canonicalize().map_err(|error| {
+                    GateError::PolicyDenied(format!("no se pudo canonicalizar repo_root: {error}"))
+                })?;
+                reject_symlink_ancestors(&canonical_root, &p.path)?;
+                let canonical = policy.resolve_safe_path(&canonical_root, &p.path)?;
                 let rel_from_repo = canonical
-                    .strip_prefix(root_path)
+                    .strip_prefix(&canonical_root)
                     .map_err(|_| GateError::PolicyDenied("ruta fuera del repositorio".to_string()))?;
                 let rel_str = rel_from_repo.to_string_lossy().replace('\\', "/");
                 if policy.forbidden.is_match(&rel_str) {
                     return Err(GateError::PolicyDenied(format!("ruta prohibida: {rel_str}")));
                 }
 
-                let raw_bytes = read_file_nofollow(&canonical, 4 * 1024 * 1024)?;
+                let raw_bytes = read_file_nofollow(&canonical, 6 * 1024 * 1024)?;
                 let hash_fnv1a64 = format!("{:016x}", Self::fnv1a_64(&raw_bytes));
                 let total_bytes = raw_bytes.len();
                 if p.as_base64 {
@@ -174,7 +177,7 @@ impl AppState {
 
     pub(super) async fn tool_repos_list(&self, params: Value) -> Result<Value, GateError> {
         let p: ReposListParams = from_value(params).map_err(|error| {
-            GateError::GithubApi(format!("parametros repos_list invalidos: {error}"))
+            GateError::InvalidParams(format!("parametros repos_list invalidos: {error}"))
         })?;
         let policy = self.load_policy()?;
         let workspace_root = policy
@@ -240,7 +243,7 @@ impl AppState {
 
     pub(super) async fn tool_repo_search(&self, params: Value) -> Result<Value, GateError> {
         let p: RepoSearchParams = from_value(params).map_err(|error| {
-            GateError::GithubApi(format!("parametros repo_search invalidos: {error}"))
+            GateError::InvalidParams(format!("parametros repo_search invalidos: {error}"))
         })?;
         let slug_str = normalize_slug(&p.repo);
         let slug = RepoSlug::new(&slug_str).map_err(|error| {
@@ -300,7 +303,7 @@ impl AppState {
 
     pub(super) async fn tool_repo_sync_diff(&self, params: Value) -> Result<Value, GateError> {
         let p: RepoSyncDiffParams = from_value(params).map_err(|error| {
-            GateError::GithubApi(format!("parametros repo_sync_diff invalidos: {error}"))
+            GateError::InvalidParams(format!("parametros repo_sync_diff invalidos: {error}"))
         })?;
         let slug_str = normalize_slug(&p.repo);
         let slug = RepoSlug::new(&slug_str).map_err(|error| {
@@ -355,7 +358,7 @@ impl AppState {
 
     pub(super) async fn tool_read_ai_map(&self, params: Value) -> Result<Value, GateError> {
         let p: ReadAiMapParams = from_value(params).map_err(|error| {
-            GateError::GithubApi(format!("parametros read_ai_map invalidos: {error}"))
+            GateError::InvalidParams(format!("parametros read_ai_map invalidos: {error}"))
         })?;
         let slug_str = normalize_slug(&p.repo);
         let slug = RepoSlug::new(&slug_str).map_err(|error| {

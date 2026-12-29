@@ -10,7 +10,8 @@ target_silicon = lto=thin, target-cpu=native
 crates/nemo-core/src/lib.rs | crate root y re-exports del nucleo | Policy, RepoIndex, GateError, git_cli, redact, audit
 crates/nemo-core/src/error.rs | errores tipados con codigos E_* | GateError, GateError::code
 crates/nemo-core/src/types.rs | tipos de dominio y mascaras de puertas | RepoSlug, PrNumber, Sha40, GateMask, AuditSnapshot, Verdict
-crates/nemo-core/src/policy.rs | motor de politica per-repo, read_only, forbidden, allowed_env, path safety | Policy, RepoStatus, is_forbidden_env_var, check_writable, resolve_safe_path, check_forbidden, check_domains, check_limits
+crates/nemo-core/src/policy.rs | motor de politica per-repo, read_only, forbidden, allowed_env, path safety | Policy, RepoStatus, is_forbidden_env_var, check_writable, resolve_safe_path, normalize_and_check_rel_path, check_forbidden, check_domains, check_limits
+crates/nemo-core/src/policy_search.rs | busqueda segura de texto UTF-8 con anti-symlink y forbidden_paths sobre nex0-kernels | Policy::search_files
 crates/nemo-core/src/git_cli.rs | wrappers git sin shell, parser porcelain v2 y numstat | local_sync_state, parse_porcelain_v2_paths, parse_numstat, count_untracked_text_lines, resolve_diff_stat
 crates/nemo-core/src/index.rs | indice invertido en memoria con aceleracion SIMD | RepoIndex, RepoIndex::build, RepoIndex::search
 crates/nemo-core/src/redact.rs | motor unico de redaccion determinista de secretos O(n) y streaming | redact_text, redact_json_value, StreamingRedactor
@@ -33,7 +34,8 @@ crates/nemo-compute/src/mcp.rs | schemas JSON y despachador MCP de las 4 tools c
 # domain: mcp-gateway (transporte HTTP/stdio, OAuth, GitHub, repo ops)
 crates/nemo-gate/src/lib.rs | crate root de nemo-gate | github, http, mcp, mcp_tools, oauth, repo_ops
 crates/nemo-gate/src/main.rs | entrypoint CLI/daemon (stdio y HTTP :8788, worker_threads=2, max_blocking_threads=4) | main
-crates/nemo-gate/src/http.rs | servidor Axum HTTP/SSE, auth Bearer/OAuth, CORS, limite 8MiB y graceful shutdown | build_router, mcp_post, health
+crates/nemo-gate/src/http.rs | servidor Axum HTTP/SSE, auth Bearer/OAuth, CORS, limite 8MiB, tokio::signal sin unsafe y stderr redactado | run, build_error_response
+crates/nemo-gate/src/http_oauth.rs | handlers Axum OAuth 2.1 (/.well-known/*, /oauth/*) y resolucion de URL base | base_url_from_headers, oauth_well_known_handler, oauth_token_handler
 crates/nemo-gate/src/oauth.rs | flujo OAuth 2.1 + PKCE para clientes MCP remotos | OAuthState, authorize, token
 crates/nemo-gate/src/github.rs | cliente HTTP/2 GitHub (PRs, checks, tree, search, merge) | GitHubClient, inspect_pr, ci_is_green, post_review, merge_pr
 crates/nemo-gate/src/mcp_tools.rs | contratos tipados y JSON Schemas de tools MCP | all_tool_schemas, parse_verdict
@@ -66,7 +68,7 @@ crates/nemo-gate/src/mcp/tests.rs | bateria de tests unitarios e integrados de h
 
 @edges
 nemo-gate/main -> nemo-gate/http, nemo-gate/mcp/mod, nemo-gate/github
-nemo-gate/http -> nemo-gate/mcp/mod, nemo-gate/oauth
+nemo-gate/http -> nemo-gate/mcp/mod, nemo-gate/http_oauth, nemo-gate/oauth, nemo-core/redact
 nemo-gate/mcp/mod -> nemo-gate/mcp/{schema,gates,fs_tools,file_edit,policy_manage,cli_ctl,env_manage,host_cmd,host_cmd_git,host_inspect,host_run,host_status,local_gate,meta_graph,mp_dispatch,opencode,opencode_delta,proc_util,sandbox,ta_dispatch,wa_dispatch}, nemo-gate/mcp_tools, nemo-gate/repo_ops, nemo-compute/mcp
 nemo-gate/mcp/{gates,fs_tools,file_edit,policy_manage,cli_ctl,env_manage,host_cmd,host_cmd_git,host_inspect,host_run,local_gate,mp_dispatch,opencode,opencode_delta,proc_util,sandbox,ta_dispatch,wa_dispatch} -> nemo-core/{policy,git_cli,types,index,error,redact,audit}, nemo-gate/github
 nemo-gate/mcp/meta_graph -> nemo-core/error
