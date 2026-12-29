@@ -74,6 +74,16 @@ if [[ "$MODE" == "full" ]]; then
     printf '%s\n' "$SHELL_CALLS" >&2
     exit 11
   fi
+
+  if command -v gitleaks >/dev/null 2>&1; then
+    if ! gitleaks detect --no-git --source . --no-banner --redact >/dev/null 2>&1; then
+      echo "[GATE][ERR] gitleaks detecto posibles secretos en el working tree" >&2
+      exit 12
+    fi
+    echo "[GATE][OK] gitleaks limpio (0 fugas)"
+  else
+    echo "[GATE][INFO] gitleaks no instalado en PATH; omitido"
+  fi
   echo "[GATE][OK] Invariantes de seguridad (no_shell, cero secretos/python)"
 fi
 

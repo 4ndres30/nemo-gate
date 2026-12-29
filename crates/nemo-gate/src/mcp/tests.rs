@@ -8,6 +8,17 @@ use std::process::Stdio;
 use std::sync::Arc;
 use tokio::sync::{oneshot, Mutex};
 
+/// Posiciona el cwd en la raiz del workspace de forma portable (via CARGO_MANIFEST_DIR),
+/// sin rutas absolutas hardcodeadas del usuario.
+fn ensure_workspace_cwd() {
+    if let Some(root) = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+    {
+        let _ = std::env::set_current_dir(root);
+    }
+}
+
 /// Devuelve si `valor` usa el esquema de autorizacion Bearer.
 /// Rechaza `Basic `, `?token=` y cualquier esquema distinto de Bearer.
 fn es_bearer_scheme(valor: &str) -> bool {
@@ -51,7 +62,7 @@ fn bearer_rechaza_query_token() {
 
 #[tokio::test]
 async fn run_local_gate_rechaza_gate_no_permitido() -> Result<(), GateError> {
-    let _ = std::env::set_current_dir("/home/javier-h/Proyectos/nemo-gate");
+    ensure_workspace_cwd();
     let state = AppState::new(None)?;
     let params = json!({ "repo": "nemo-gate", "gate": "rm -rf" });
     let result = state.tool_run_local_gate(params).await;
@@ -64,7 +75,7 @@ async fn run_local_gate_rechaza_gate_no_permitido() -> Result<(), GateError> {
 
 #[tokio::test]
 async fn dispatch_opencode_rechaza_archivos_prohibidos() -> Result<(), GateError> {
-    let _ = std::env::set_current_dir("/home/javier-h/Proyectos/nemo-gate");
+    ensure_workspace_cwd();
     let state = AppState::new(None)?;
     let params = json!({
         "repo": "nemo-gate",
@@ -82,7 +93,7 @@ async fn dispatch_opencode_rechaza_archivos_prohibidos() -> Result<(), GateError
 
 #[tokio::test]
 async fn dispatch_agy_rechaza_archivos_prohibidos() -> Result<(), GateError> {
-    let _ = std::env::set_current_dir("/home/javier-h/Proyectos/nemo-gate");
+    ensure_workspace_cwd();
     let state = AppState::new(None)?;
     let params = json!({
         "repo": "nemo-gate",
@@ -100,7 +111,7 @@ async fn dispatch_agy_rechaza_archivos_prohibidos() -> Result<(), GateError> {
 
 #[tokio::test]
 async fn dispatch_agy_rechaza_effort_invalido() -> Result<(), GateError> {
-    let _ = std::env::set_current_dir("/home/javier-h/Proyectos/nemo-gate");
+    ensure_workspace_cwd();
     let state = AppState::new(None)?;
     let params = json!({
         "repo": "nemo-gate",
@@ -117,7 +128,7 @@ async fn dispatch_agy_rechaza_effort_invalido() -> Result<(), GateError> {
 
 #[tokio::test]
 async fn dispatch_agy_rechaza_model_flag_injection() -> Result<(), GateError> {
-    let _ = std::env::set_current_dir("/home/javier-h/Proyectos/nemo-gate");
+    ensure_workspace_cwd();
     let state = AppState::new(None)?;
     let params = json!({
         "repo": "nemo-gate",
@@ -141,7 +152,7 @@ fn all_tool_schemas_incluye_dispatch_agy() -> Result<(), GateError> {
 
 #[tokio::test]
 async fn opencode_job_status_rechaza_id_inexistente() -> Result<(), GateError> {
-    let _ = std::env::set_current_dir("/home/javier-h/Proyectos/nemo-gate");
+    ensure_workspace_cwd();
     let state = AppState::new(None)?;
     let params = json!({ "job_id": "oc-no-existe" });
     let result = state.tool_opencode_job_status(params).await;
@@ -154,7 +165,7 @@ async fn opencode_job_status_rechaza_id_inexistente() -> Result<(), GateError> {
 
 #[tokio::test]
 async fn repo_search_usa_indice_en_cache() -> Result<(), GateError> {
-    let _ = std::env::set_current_dir("/home/javier-h/Proyectos/nemo-gate");
+    ensure_workspace_cwd();
     let state = AppState::new(None)?;
     let params = json!({ "repo": "nemo-gate", "query": "RepoIndex", "max_hits": 10 });
     let value = state.tool_repo_search(params).await?;
@@ -193,7 +204,7 @@ async fn repo_locks_son_independientes_por_repo() -> Result<(), GateError> {
 
 #[tokio::test]
 async fn lock_scope_rechaza_scope_vacio() -> Result<(), GateError> {
-    let _ = std::env::set_current_dir("/home/javier-h/Proyectos/nemo-gate");
+    ensure_workspace_cwd();
     let state = AppState::new(None)?;
     let params = json!({ "repo": "4ndres30/nemo-gate", "scope": "" });
     let result = state.tool_lock_scope(params).await;
@@ -206,7 +217,7 @@ async fn lock_scope_rechaza_scope_vacio() -> Result<(), GateError> {
 
 #[tokio::test]
 async fn lock_scope_rechaza_traversal() -> Result<(), GateError> {
-    let _ = std::env::set_current_dir("/home/javier-h/Proyectos/nemo-gate");
+    ensure_workspace_cwd();
     let state = AppState::new(None)?;
     let params = json!({ "repo": "4ndres30/nemo-gate", "scope": "../../../etc/passwd" });
     let result = state.tool_lock_scope(params).await;
@@ -219,7 +230,7 @@ async fn lock_scope_rechaza_traversal() -> Result<(), GateError> {
 
 #[tokio::test]
 async fn lock_scope_rechaza_ruta_absoluta() -> Result<(), GateError> {
-    let _ = std::env::set_current_dir("/home/javier-h/Proyectos/nemo-gate");
+    ensure_workspace_cwd();
     let state = AppState::new(None)?;
     let params = json!({ "repo": "4ndres30/nemo-gate", "scope": "/etc/passwd" });
     let result = state.tool_lock_scope(params).await;
@@ -232,7 +243,7 @@ async fn lock_scope_rechaza_ruta_absoluta() -> Result<(), GateError> {
 
 #[tokio::test]
 async fn lock_scope_rechaza_ruta_inexistente() -> Result<(), GateError> {
-    let _ = std::env::set_current_dir("/home/javier-h/Proyectos/nemo-gate");
+    ensure_workspace_cwd();
     let state = AppState::new(None)?;
     let params = json!({ "repo": "4ndres30/nemo-gate", "scope": "ruta/que/no/existe.rs" });
     let result = state.tool_lock_scope(params).await;
@@ -245,7 +256,7 @@ async fn lock_scope_rechaza_ruta_inexistente() -> Result<(), GateError> {
 
 #[tokio::test]
 async fn repo_status_repo_no_permitido_devuelve_clean_false() -> Result<(), GateError> {
-    let _ = std::env::set_current_dir("/home/javier-h/Proyectos/nemo-gate");
+    ensure_workspace_cwd();
     let state = AppState::new(None)?;
     let params = json!({ "repo": "nonexistent/repo" });
     let value = state.tool_repo_status(params).await?;
@@ -264,7 +275,7 @@ async fn repo_status_repo_no_permitido_devuelve_clean_false() -> Result<(), Gate
 
 #[tokio::test]
 async fn repo_status_lee_estado_real_de_repo_local() -> Result<(), GateError> {
-    let _ = std::env::set_current_dir("/home/javier-h/Proyectos/nemo-gate");
+    ensure_workspace_cwd();
     let state = AppState::new(None)?;
     let params = json!({ "repo": "4ndres30/nemo-gate" });
     let value = state.tool_repo_status(params).await?;
@@ -286,7 +297,7 @@ async fn repo_status_lee_estado_real_de_repo_local() -> Result<(), GateError> {
 
 #[tokio::test]
 async fn audit_snapshot_sin_pr_devuelve_head_sha_real() -> Result<(), GateError> {
-    let _ = std::env::set_current_dir("/home/javier-h/Proyectos/nemo-gate");
+    ensure_workspace_cwd();
     let state = AppState::new(None)?;
     let params = json!({ "repo": "4ndres30/nemo-gate", "pr": null });
     let value = state.tool_audit_snapshot(params).await?;
@@ -313,7 +324,7 @@ async fn audit_snapshot_sin_pr_devuelve_head_sha_real() -> Result<(), GateError>
 
 #[tokio::test]
 async fn submit_verdict_bloquea_merge_sin_auto_merge() -> Result<(), GateError> {
-    let _ = std::env::set_current_dir("/home/javier-h/Proyectos/nemo-gate");
+    ensure_workspace_cwd();
     let state = AppState::new(None)?;
     let params = json!({ "repo": "4ndres30/terapeutas-australes-suite", "pr": 1, "verdict": "merge" });
     let result = state.tool_submit_verdict(params).await;
@@ -326,7 +337,7 @@ async fn submit_verdict_bloquea_merge_sin_auto_merge() -> Result<(), GateError> 
 
 #[tokio::test]
 async fn submit_verdict_rechaza_expected_head_sha_invalido() -> Result<(), GateError> {
-    let _ = std::env::set_current_dir("/home/javier-h/Proyectos/nemo-gate");
+    ensure_workspace_cwd();
     let state = AppState::new(None)?;
     let params = json!({ "repo": "4ndres30/nemo-gate", "pr": 1, "verdict": "approve", "expected_head_sha": "invalido" });
     let result = state.tool_submit_verdict(params).await;
@@ -339,7 +350,7 @@ async fn submit_verdict_rechaza_expected_head_sha_invalido() -> Result<(), GateE
 
 #[tokio::test]
 async fn repo_search_max_hits_cero_usa_cincuenta() -> Result<(), GateError> {
-    let _ = std::env::set_current_dir("/home/javier-h/Proyectos/nemo-gate");
+    ensure_workspace_cwd();
     let state = AppState::new(None)?;
     let params = json!({ "repo": "4ndres30/nemo-gate", "query": "fn", "max_hits": 0 });
     let value = state.tool_repo_search(params).await?;
@@ -357,7 +368,7 @@ async fn repo_search_max_hits_cero_usa_cincuenta() -> Result<(), GateError> {
 
 #[tokio::test]
 async fn file_read_rechaza_rango_invertido() -> Result<(), GateError> {
-    let _ = std::env::set_current_dir("/home/javier-h/Proyectos/nemo-gate");
+    ensure_workspace_cwd();
     let state = AppState::new(None)?;
     let params = json!({ "repo": "4ndres30/nemo-gate", "path": "Cargo.toml", "start_line": 10, "end_line": 5 });
     let result = state.tool_file_read(params).await;
@@ -372,7 +383,7 @@ async fn file_read_rechaza_rango_invertido() -> Result<(), GateError> {
 
 #[tokio::test]
 async fn opencode_lock_rechaza_segundo_job_concurrent() -> Result<(), GateError> {
-    let _ = std::env::set_current_dir("/home/javier-h/Proyectos/nemo-gate");
+    ensure_workspace_cwd();
     let state = AppState::new(None)?;
     state
         .opencode_active
@@ -401,7 +412,7 @@ async fn opencode_lock_rechaza_segundo_job_concurrent() -> Result<(), GateError>
 
 #[tokio::test]
 async fn opencode_concurrency_cap_rechaza_tercer_job() -> Result<(), GateError> {
-    let _ = std::env::set_current_dir("/home/javier-h/Proyectos/nemo-gate");
+    ensure_workspace_cwd();
     let state = AppState::new(None)?;
     let _p1 = state.heavy_proc_sem.clone().try_acquire_owned();
     let _p2 = state.heavy_proc_sem.clone().try_acquire_owned();
@@ -626,7 +637,7 @@ async fn opencode_job_cancel_ya_terminal_no_falla() -> Result<(), GateError> {
 
 #[tokio::test]
 async fn ctx_checkpoint_rechaza_cas_mismatch() -> Result<(), GateError> {
-    let _ = std::env::set_current_dir("/home/javier-h/Proyectos/nemo-gate");
+    ensure_workspace_cwd();
     let state = AppState::new(None)?;
     let result = state
         .tool_ctx_checkpoint(json!({

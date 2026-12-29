@@ -1,13 +1,14 @@
 @state
 format = sil/1
 repo = 4ndres30/nemo-gate
-phase = V2_L4_DONE
-next_phase = V2_L5_HERMETIC_CI_LIVE_UPGRADE
+phase = V2_L5_DONE
+next_phase = PROD_LIVE_V2_LENOVO_80SX
 host = LENOVO_80SX
 tools_mcp = 38/38
 tools_list_bytes = <=15360
 tests = 175/175
 clippy = 0_warnings
 gitleaks = 0_leaks
-last_lote = V2-L4 (silicio-stt unit 15u, service_enable/disable guard self, 11 release bins ELF+.prev, unique self-restart unit, shared reqwest client, HMAC ctok 120s, parse TA UDS struct, mp live_stock_set/link, wa health+redact, psql loopback+WAL)
-next_lote = V2-L5 (remove hardcoded cwd tests, CI assert 38 tools <=15360B, gitleaks check in gate.sh, build_silicon release, install_release_bin + live self-restart smoke)
+bin_release_bytes = 8676536
+last_lote = V2-L5 (hermetic tests via CARGO_MANIFEST_DIR, gitleaks check in scripts/gate.sh, sync MAP/PLAN/STATE, build_silicon release 8676536B, install_release_bin + live self-restart)
+next_lote = NONE (Plan Maestro V2 L0-L5 cerrado)

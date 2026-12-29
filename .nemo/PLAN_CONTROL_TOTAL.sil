@@ -4,10 +4,10 @@ version:2
 repo:4ndres30/nemo-gate
 head_base:a81a2c8fc79457b1a2873c239f76f8977d06aee1
 date:2026-12-29
-mode:audit_v2_hardening_in_progress
+mode:completed_V2_L0_L5
 prior_phase:L0_L6_DONE
 host:LENOVO_80SX|cpu:Skylake_2C4T_AVX2_FMA|ram_mib:11156|ram_avail_mib:3242|zram_mib:6143|gpu:Intel_HD_520_igpu_only
-baseline_tests:159/159
+baseline_tests:175/175
 baseline_tools:38/38
 
 [PRINCIPLES]
