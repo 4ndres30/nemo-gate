@@ -499,6 +499,7 @@ pub(super) fn build_gate_command(
 ) -> Result<Command, GateError> {
     let repo_str = repo_path.to_string_lossy().to_string();
     let mut b = new_bwrap_base()?;
+    b.arg("--unshare-net");
 
     if let Ok(home) = env::var("HOME") {
         b.args(["--tmpfs", &home]);
@@ -527,6 +528,7 @@ pub(super) fn build_gate_command(
             ".local/bin",
             ".nvm",
             ".cache/ms-playwright",
+            ".cache/node/corepack",
         ] {
             let src = home_path.join(rel);
             if src.is_dir() {

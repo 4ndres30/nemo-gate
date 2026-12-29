@@ -9,6 +9,7 @@ use super::host_cmd::{run_argv, serialize_result, HostCmdAction, HostCmdParams, 
 use crate::mcp::{normalize_slug, AppState};
 use nemo_core::audit::{AuditInput, AuditLogger};
 use nemo_core::error::GateError;
+use nemo_core::git_cli;
 use nemo_core::policy::Policy;
 use nemo_core::types::RepoSlug;
 use serde_json::Value;
@@ -173,11 +174,28 @@ pub(super) async fn handle_git_action(
             if !p.files.is_empty() {
                 let mut norm_files = Vec::with_capacity(p.files.len());
                 for f in &p.files {
-                    norm_files.push(validate_rel_path(f)?);
+                    let nf = validate_rel_path(f)?;
+                    norm_files.push(policy.normalize_and_check_rel_path(&nf)?);
                 }
-                policy.check_forbidden(&norm_files)?;
                 args.push("--".to_string());
                 args.extend(norm_files);
+            } else {
+                let name_args = vec!["diff".to_string(), "--name-only".to_string()];
+                if let Ok((0, names_out, _, _)) =
+                    run_argv("/usr/bin/git", &name_args, Some(Path::new(&local_path)), None).await
+                {
+                    let excluded: Vec<String> = names_out
+                        .lines()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && policy.forbidden.is_match(s))
+                        .map(|s| format!(":(exclude){s}"))
+                        .collect();
+                    if !excluded.is_empty() {
+                        args.push("--".to_string());
+                        args.push(".".to_string());
+                        args.extend(excluded);
+                    }
+                }
             }
             let (code, stdout, stderr, truncated) =
                 run_argv("/usr/bin/git", &args, Some(Path::new(&local_path)), None).await?;
@@ -462,16 +480,16 @@ pub(super) async fn handle_git_action(
 
             let mut norm_files = Vec::with_capacity(p.files.len());
             for f in &p.files {
-                norm_files.push(validate_rel_path(f)?);
+                let nf = validate_rel_path(f)?;
+                norm_files.push(policy.normalize_and_check_rel_path(&nf)?);
             }
-            policy.check_forbidden(&norm_files)?;
 
             let repo_lock = state.repo_lock(slug.as_str());
             let _guard = repo_lock.lock().await;
             let cwd = Path::new(&local_path);
 
             let mut add_args = vec!["add".to_string(), "--".to_string()];
-            add_args.extend(norm_files);
+            add_args.extend(norm_files.clone());
             let (add_code, add_out, add_err, add_trunc) =
                 run_argv("/usr/bin/git", &add_args, Some(cwd), None).await?;
             if add_code != 0 {
@@ -485,7 +503,8 @@ pub(super) async fn handle_git_action(
                 });
             }
 
-            let commit_args = vec!["commit".to_string(), "-m".to_string(), msg.to_string()];
+            let mut commit_args = vec!["commit".to_string(), "-m".to_string(), msg.to_string(), "--".to_string()];
+            commit_args.extend(norm_files);
             let (code, stdout, stderr, truncated) =
                 run_argv("/usr/bin/git", &commit_args, Some(cwd), None).await?;
             state.index_cache.remove(slug.as_str());
@@ -580,6 +599,74 @@ pub(super) async fn handle_git_action(
                 stdout,
                 stderr,
                 truncated,
+            })
+        }
+        HostCmdAction::GitRebase => {
+            let (slug, local_path, _policy) = resolve_writable_repo(state, p.repo.as_deref())?;
+            let repo_lock = state.repo_lock(slug.as_str());
+            let _guard = repo_lock.lock().await;
+            let cwd = Path::new(&local_path);
+            let branch = git_cli::current_branch(cwd).unwrap_or_default();
+            if branch == "main" || branch == "master" {
+                return Err(GateError::PolicyDenied(format!(
+                    "git_rebase prohibido en rama protegida '{branch}'"
+                )));
+            }
+            let args = if let Some(base_raw) = p.base_ref.as_deref() {
+                let base = validate_git_ref(base_raw, true, "base_ref")?;
+                vec!["rebase".to_string(), base]
+            } else {
+                vec!["rebase".to_string(), "--abort".to_string()]
+            };
+            let (code, stdout, stderr, truncated) =
+                run_argv("/usr/bin/git", &args, Some(cwd), None).await?;
+            state.index_cache.remove(slug.as_str());
+            audit_git_mutation("git_rebase", slug.as_str(), code == 0, p.base_ref.clone());
+            serialize_result(HostCmdResult {
+                action: "git_rebase",
+                ok: code == 0,
+                exit_code: code,
+                stdout,
+                stderr,
+                truncated,
+            })
+        }
+        HostCmdAction::GitCleanFile => {
+            let (slug, local_path, policy) = resolve_writable_repo(state, p.repo.as_deref())?;
+            if p.files.is_empty() {
+                return Err(GateError::InvalidParams(
+                    "git_clean_file requiere al menos un archivo untracked en files".into(),
+                ));
+            }
+            let repo_lock = state.repo_lock(slug.as_str());
+            let _guard = repo_lock.lock().await;
+            let cwd = Path::new(&local_path);
+            let status_out = git_cli::git_status_porcelain(cwd)?;
+            let (_dirty, untracked) = git_cli::parse_porcelain_v2_paths(&status_out);
+            let mut removed: Vec<String> = Vec::new();
+            for raw in &p.files {
+                let rel = validate_rel_path(raw)?;
+                let norm = policy.normalize_and_check_rel_path(&rel)?;
+                if !untracked.iter().any(|u| u == &norm) {
+                    return Err(GateError::PolicyDenied(format!(
+                        "git_clean_file solo elimina archivos untracked: {norm}"
+                    )));
+                }
+                let full = super::file_edit::reject_symlink_ancestors(cwd, &norm)?;
+                std::fs::remove_file(&full).map_err(|e| {
+                    GateError::GitExec(format!("no se pudo eliminar {norm}: {e}"))
+                })?;
+                removed.push(norm);
+            }
+            state.index_cache.remove(slug.as_str());
+            audit_git_mutation("git_clean_file", slug.as_str(), true, Some(removed.join(",")));
+            serialize_result(HostCmdResult {
+                action: "git_clean_file",
+                ok: true,
+                exit_code: 0,
+                stdout: format!("removed={}", removed.join(",")),
+                stderr: String::new(),
+                truncated: false,
             })
         }
         _ => Err(GateError::InvalidParams(

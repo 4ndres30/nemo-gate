@@ -108,13 +108,25 @@ pub(super) fn resolve_builtin_gate(gate: &str) -> Result<(String, Vec<String>), 
             "cargo".to_string(),
             vec!["build".to_string(), "--release".to_string()],
         )),
+        "gate_fast" => Ok((
+            "./scripts/gate.sh".to_string(),
+            vec!["--fast".to_string()],
+        )),
+        "gate_full" => Ok((
+            "./scripts/gate.sh".to_string(),
+            vec!["--full".to_string()],
+        )),
+        "gate_release" => Ok((
+            "./scripts/gate.sh".to_string(),
+            vec!["--full".to_string(), "--release".to_string()],
+        )),
         "pnpm_lint" => Ok(("pnpm".to_string(), vec!["run".into(), "lint".into()])),
         "pnpm_typecheck" => Ok(("pnpm".to_string(), vec!["run".into(), "typecheck".into()])),
         "pnpm_build" => Ok(("pnpm".to_string(), vec!["run".into(), "build".into()])),
         "pnpm_test" => Ok(("pnpm".to_string(), vec!["test".into()])),
         "pnpm_check" => Ok(("pnpm".to_string(), vec!["run".into(), "check".into()])),
         other => Err(GateError::PolicyDenied(format!(
-            "gate no permitida: {other} (use check, clippy, test, build_silicon, pnpm_lint, pnpm_typecheck, pnpm_build, pnpm_test, pnpm_check o .nemo/gates.yaml)"
+            "gate no permitida: {other} (use check, clippy, test, build_silicon, gate_fast, gate_full, gate_release, pnpm_* o .nemo/gates.yaml)"
         ))),
     }
 }
@@ -356,5 +368,24 @@ mod tests {
             Some(("pnpm".to_string(), vec!["run".into(), "check".into()]))
         );
         assert!(resolve_builtin_gate("rm_rf").is_err());
+    }
+
+    #[test]
+    fn resolve_builtin_gate_supports_gate_sh_presets() {
+        assert_eq!(
+            resolve_builtin_gate("gate_fast").ok(),
+            Some(("./scripts/gate.sh".to_string(), vec!["--fast".to_string()]))
+        );
+        assert_eq!(
+            resolve_builtin_gate("gate_full").ok(),
+            Some(("./scripts/gate.sh".to_string(), vec!["--full".to_string()]))
+        );
+        assert_eq!(
+            resolve_builtin_gate("gate_release").ok(),
+            Some((
+                "./scripts/gate.sh".to_string(),
+                vec!["--full".to_string(), "--release".to_string()]
+            ))
+        );
     }
 }

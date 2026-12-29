@@ -1,13 +1,13 @@
 @state
 format = sil/1
 repo = 4ndres30/nemo-gate
-phase = V2_L2_DONE
-next_phase = V2_L3_GIT_MULTISTACK_GATES
+phase = V2_L3_DONE
+next_phase = V2_L4_SYSTEMD_BRIDGES
 host = LENOVO_80SX
 tools_mcp = 38/38
 tools_list_bytes = <=15360
-tests = 173/173
+tests = 174/174
 clippy = 0_warnings
 gitleaks = 0_leaks
-last_lote = V2-L2 (file_edit old/new base64, file_read 6MiB+canonical root, http tokio::signal sin unsafe, stderr redact, legacy /mcp/{token} disabled default, split http_oauth.rs & policy_search.rs <=600 LOC)
-next_lote = V2-L3 (git_commit scoped files, git_diff exclude forbidden, git_rebase safe, git_clean_file, builtin gate_fast/full/release + default unshare-net + corepack RO mount)
+last_lote = V2-L3 (git_commit acotado -- files, git_diff excluye forbidden_paths, git_rebase seguro, git_clean_file untracked, presets gate_fast/full/release, unshare-net default + corepack RO mount)
+next_lote = V2-L4 (silicio-stt unit, service_enable/disable guard self, 11 release bins ELF+.prev, unique self-restart unit, shared reqwest client, HMAC ctok 120s, parse TA UDS struct, mp live_stock_set/link, wa health+WAL+redact, psql loopback+WAL)

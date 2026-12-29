@@ -78,6 +78,8 @@ pub enum HostCmdAction {
     GitTag,
     GitPush,
     GitApply,
+    GitRebase,
+    GitCleanFile,
 }
 
 /// Parametros de la herramienta MCP `host_cmd`.
@@ -165,7 +167,9 @@ pub fn host_cmd_tool_schema() -> Value {
                         "git_commit",
                         "git_tag",
                         "git_push",
-                        "git_apply"
+                        "git_apply",
+                        "git_rebase",
+                        "git_clean_file"
                     ]
                 },
                 "unit": { "type": "string" },
@@ -510,7 +514,9 @@ pub async fn handle_host_cmd(state: &AppState, params: Value) -> Result<Value, G
         | HostCmdAction::GitCommit
         | HostCmdAction::GitTag
         | HostCmdAction::GitPush
-        | HostCmdAction::GitApply => super::host_cmd_git::handle_git_action(state, &p).await,
+        | HostCmdAction::GitApply
+        | HostCmdAction::GitRebase
+        | HostCmdAction::GitCleanFile => super::host_cmd_git::handle_git_action(state, &p).await,
     }
 }
 
@@ -555,13 +561,13 @@ mod tests {
     }
 
     #[test]
-    fn host_cmd_schema_exposes_all_21_actions() {
+    fn host_cmd_schema_exposes_all_23_actions() {
         let s = host_cmd_tool_schema();
         assert_eq!(s.get("name").and_then(|v| v.as_str()), Some("host_cmd"));
         let actions = s
             .pointer("/inputSchema/properties/action/enum")
             .and_then(|v| v.as_array())
             .map(Vec::len);
-        assert_eq!(actions, Some(21));
+        assert_eq!(actions, Some(23));
     }
 }
