@@ -6,7 +6,6 @@
 use super::{normalize_slug, AppState};
 use nemo_core::audit::{AuditInput, AuditLogger};
 use nemo_core::error::GateError;
-use nemo_core::policy::Policy;
 use nemo_core::types::RepoSlug;
 use serde::Deserialize;
 use serde_json::Value;
@@ -121,32 +120,6 @@ pub(crate) fn write_atomic_nofollow(
     Ok(format!("{:016x}", AppState::fnv1a_64(bytes)))
 }
 
-fn is_policy_yaml_path(path: &str) -> bool {
-    let norm = path.replace('\\', "/");
-    let trimmed = norm.trim_start_matches("./");
-    trimmed == "policy.yaml" || Path::new(trimmed).file_name().is_some_and(|n| n == "policy.yaml")
-}
-
-fn validate_edit_rel_path(path: &str, policy: &Policy) -> Result<(), GateError> {
-    if is_policy_yaml_path(path) {
-        return Err(GateError::PolicyDirectWriteForbidden(
-            "edicion directa sobre policy.yaml prohibida; usa policy_manage".into(),
-        ));
-    }
-    if path.is_empty() || path.starts_with('/') {
-        return Err(GateError::PolicyDenied(format!("ruta invalida: {path}")));
-    }
-    if path.split('/').any(|c| c == "..") {
-        return Err(GateError::PolicyDenied(format!(
-            "ruta insegura (..): {path}"
-        )));
-    }
-    if path == ".git" || path.starts_with(".git/") || policy.forbidden.is_match(path) {
-        return Err(GateError::PolicyDenied(format!("ruta prohibida: {path}")));
-    }
-    Ok(())
-}
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FileEditAction {
@@ -198,7 +171,7 @@ pub fn file_edit_tool_schema() -> Value {
 }
 
 fn audit_file_edit(action: &str, repo: &str, paths: Vec<String>) {
-    let Some(logger) = AuditLogger::default_host_logger() else {
+    let Some(logger) = AuditLogger::shared_host_logger() else {
         return;
     };
     let _ = logger.append(AuditInput {
@@ -228,20 +201,19 @@ pub async fn handle_file_edit(state: &AppState, params: Value) -> Result<Value, 
         .local_path(&slug)
         .ok_or_else(|| GateError::PolicyDenied(format!("repo sin local_path: {slug_str}")))?;
     let root_path = Path::new(repo_root);
-    validate_edit_rel_path(&p.path, &policy)?;
+    let norm_path = policy.normalize_and_check_rel_path(&p.path)?;
 
     let repo_lock = state.repo_lock(slug.as_str());
     let _guard = repo_lock.lock().await;
 
-    let src_full = reject_symlink_ancestors(root_path, &p.path)?;
+    let src_full = reject_symlink_ancestors(root_path, &norm_path)?;
     let cur_bytes = read_file_nofollow(&src_full, 6 * 1024 * 1024)?;
     let cur_hash = format!("{:016x}", AppState::fnv1a_64(&cur_bytes));
 
     if let Some(ref exp) = p.expected_hash {
         if !exp.is_empty() && exp != &cur_hash {
             return Err(GateError::StateCas(format!(
-                "CAS mismatch en {}: esperado='{exp}', actual='{cur_hash}'",
-                p.path
+                "CAS mismatch en {norm_path}: esperado='{exp}', actual='{cur_hash}'"
             )));
         }
     }
@@ -274,13 +246,13 @@ pub async fn handle_file_edit(state: &AppState, params: Value) -> Result<Value, 
             } else {
                 src_str.replacen(old_text, new_text, 1)
             };
-            let new_hash = write_atomic_nofollow(root_path, &p.path, updated.as_bytes())?;
-            audit_file_edit("patch", &slug_str, vec![p.path.clone()]);
+            let new_hash = write_atomic_nofollow(root_path, &norm_path, updated.as_bytes())?;
+            audit_file_edit("patch", &slug_str, vec![norm_path.clone()]);
             serde_json::json!({
                 "ok": true,
                 "repo": p.repo,
                 "action": "patch",
-                "path": p.path,
+                "path": norm_path,
                 "replacements": if p.replace_all { count } else { 1 },
                 "bytes": updated.len(),
                 "prev_hash": cur_hash,
@@ -289,14 +261,14 @@ pub async fn handle_file_edit(state: &AppState, params: Value) -> Result<Value, 
         }
         FileEditAction::Delete => {
             fs::remove_file(&src_full).map_err(|e| {
-                GateError::GitExec(format!("no se pudo eliminar {}: {e}", p.path))
+                GateError::GitExec(format!("no se pudo eliminar {norm_path}: {e}"))
             })?;
-            audit_file_edit("delete", &slug_str, vec![p.path.clone()]);
+            audit_file_edit("delete", &slug_str, vec![norm_path.clone()]);
             serde_json::json!({
                 "ok": true,
                 "repo": p.repo,
                 "action": "delete",
-                "path": p.path,
+                "path": norm_path,
                 "prev_hash": cur_hash,
             })
         }
@@ -304,11 +276,11 @@ pub async fn handle_file_edit(state: &AppState, params: Value) -> Result<Value, 
             let dest_rel = p.dest_path.as_deref().ok_or_else(|| {
                 GateError::InvalidParams("move requiere dest_path".to_string())
             })?;
-            validate_edit_rel_path(dest_rel, &policy)?;
-            let dest_full = reject_symlink_ancestors(root_path, dest_rel)?;
+            let norm_dest = policy.normalize_and_check_rel_path(dest_rel)?;
+            let dest_full = reject_symlink_ancestors(root_path, &norm_dest)?;
             if dest_full.exists() && !p.overwrite {
                 return Err(GateError::PolicyDenied(format!(
-                    "dest_path ya existe (usa overwrite=true): {dest_rel}"
+                    "dest_path ya existe (usa overwrite=true): {norm_dest}"
                 )));
             }
             if let Some(parent) = dest_full.parent() {
@@ -317,15 +289,15 @@ pub async fn handle_file_edit(state: &AppState, params: Value) -> Result<Value, 
                 })?;
             }
             fs::rename(&src_full, &dest_full).map_err(|e| {
-                GateError::GitExec(format!("no se pudo mover {} -> {dest_rel}: {e}", p.path))
+                GateError::GitExec(format!("no se pudo mover {norm_path} -> {norm_dest}: {e}"))
             })?;
-            audit_file_edit("move", &slug_str, vec![p.path.clone(), dest_rel.to_string()]);
+            audit_file_edit("move", &slug_str, vec![norm_path.clone(), norm_dest.clone()]);
             serde_json::json!({
                 "ok": true,
                 "repo": p.repo,
                 "action": "move",
-                "path": p.path,
-                "dest_path": dest_rel,
+                "path": norm_path,
+                "dest_path": norm_dest,
                 "hash_fnv1a64": cur_hash,
             })
         }
@@ -366,5 +338,23 @@ mod tests {
         assert!(read_file_nofollow(&link, 1024).is_err());
         assert!(reject_symlink_ancestors(&dir, "link.txt").is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dot_slash_and_backslash_env_paths_are_rejected_by_canonical_policy() {
+        let pol = nemo_core::policy::Policy::load_from_text(
+            "version: 1\nallowed_repos:\n  - name: \"4ndres30/demo\"\nauto_merge_limits:\n  max_lines: 10\n  max_files: 2\n  allowed_branch_prefixes: []\nforbidden_paths:\n  - \".env\"\n  - \".env.*\"\n  - \"**/*.key\"\n",
+        );
+        assert!(pol.is_ok());
+        if let Ok(p) = pol {
+            assert!(p.normalize_and_check_rel_path("./.env").is_err());
+            assert!(p.normalize_and_check_rel_path(".\\.env.local").is_err());
+            assert!(p.normalize_and_check_rel_path("apps/api/./.env").is_err());
+            assert!(p.normalize_and_check_rel_path("./policy.yaml").is_err());
+            assert_eq!(
+                p.normalize_and_check_rel_path("./src/lib.rs").ok().as_deref(),
+                Some("src/lib.rs")
+            );
+        }
     }
 }

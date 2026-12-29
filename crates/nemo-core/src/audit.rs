@@ -7,13 +7,15 @@ use crate::error::GateError;
 use crate::redact::redact_text;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_MAX_BYTES: u64 = 10 * 1024 * 1024;
 pub const DEFAULT_MAX_FILES: usize = 5;
+
+static SHARED_HOST_LOGGER: OnceLock<Option<AuditLogger>> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEvent {
@@ -59,16 +61,47 @@ pub struct AuditLogger {
     inner: Mutex<AuditInner>,
 }
 
+fn open_read_nofollow(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc_o_nofollow());
+    }
+    opts.open(path)
+}
+
+fn load_tail_state(path: &Path) -> (u64, String) {
+    let Ok(file) = open_read_nofollow(path) else {
+        return (0, "GENESIS".to_string());
+    };
+    let reader = BufReader::new(file);
+    let mut last_line = String::new();
+    for line in reader.lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            last_line.clear();
+            last_line.push_str(trimmed);
+        }
+    }
+    if last_line.is_empty() {
+        return (0, "GENESIS".to_string());
+    }
+    match serde_json::from_str::<AuditEvent>(&last_line) {
+        Ok(ev) if !ev.entry_hash.is_empty() => (ev.seq, ev.entry_hash),
+        _ => (0, "GENESIS".to_string()),
+    }
+}
+
 impl AuditLogger {
     pub fn new(path: PathBuf, max_bytes: u64, max_files: usize) -> Self {
+        let (seq, prev_hash) = load_tail_state(&path);
         Self {
             path,
             max_bytes: max_bytes.max(1024),
             max_files: max_files.max(1),
-            inner: Mutex::new(AuditInner {
-                seq: 0,
-                prev_hash: "GENESIS".to_string(),
-            }),
+            inner: Mutex::new(AuditInner { seq, prev_hash }),
         }
     }
 
@@ -76,6 +109,74 @@ impl AuditLogger {
         let home = std::env::var("HOME").ok()?;
         let path = PathBuf::from(home).join(".local/share/nemo-gate/audit.jsonl");
         Some(Self::new(path, DEFAULT_MAX_BYTES, DEFAULT_MAX_FILES))
+    }
+
+    /// Singleton global por proceso para preservar la cadena SHA-256 sin relecturas por evento.
+    pub fn shared_host_logger() -> Option<&'static Self> {
+        SHARED_HOST_LOGGER
+            .get_or_init(Self::default_host_logger)
+            .as_ref()
+    }
+
+    /// Verifica integridad criptografica de la cadena SHA-256 en un archivo `audit.jsonl`.
+    pub fn verify_chain(path: &Path) -> Result<u64, GateError> {
+        let file = open_read_nofollow(path)
+            .map_err(|e| GateError::PolicyDenied(format!("no se pudo abrir audit.jsonl: {e}")))?;
+        let reader = BufReader::new(file);
+        let mut count: u64 = 0;
+        let mut expected_seq: Option<u64> = None;
+        let mut expected_prev: Option<String> = None;
+
+        for (idx, line_res) in reader.lines().enumerate() {
+            let line = line_res.map_err(|e| {
+                GateError::GitExec(format!("error leyendo linea {} de audit.jsonl: {e}", idx + 1))
+            })?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut ev: AuditEvent = serde_json::from_str(trimmed).map_err(|e| {
+                GateError::PolicyDenied(format!(
+                    "linea {} de audit.jsonl corrupta: {e}",
+                    idx + 1
+                ))
+            })?;
+            if let Some(exp_s) = expected_seq {
+                if ev.seq != exp_s {
+                    return Err(GateError::PolicyDenied(format!(
+                        "salto de secuencia WAL en linea {}: esperado {exp_s}, actual {}",
+                        idx + 1,
+                        ev.seq
+                    )));
+                }
+            } else if ev.seq == 1 && ev.prev_hash != "GENESIS" {
+                return Err(GateError::PolicyDenied(
+                    "primer evento WAL (seq=1) debe tener prev_hash=GENESIS".into(),
+                ));
+            }
+            if let Some(ref exp_p) = expected_prev {
+                if &ev.prev_hash != exp_p {
+                    return Err(GateError::PolicyDenied(format!(
+                        "cadena SHA-256 rota en linea {}: prev_hash mismatch",
+                        idx + 1
+                    )));
+                }
+            }
+            let claimed_hash = std::mem::take(&mut ev.entry_hash);
+            let body = serde_json::to_string(&ev)
+                .map_err(|e| GateError::Serialization(format!("error serializando audit: {e}")))?;
+            let actual_hash = sha256_hex(body.as_bytes());
+            if claimed_hash != actual_hash {
+                return Err(GateError::PolicyDenied(format!(
+                    "hash manipulado en linea {} de audit.jsonl",
+                    idx + 1
+                )));
+            }
+            expected_seq = Some(ev.seq + 1);
+            expected_prev = Some(claimed_hash);
+            count += 1;
+        }
+        Ok(count)
     }
 
     pub fn append(&self, input: AuditInput) -> Result<AuditEvent, GateError> {
@@ -305,6 +406,57 @@ mod tests {
                 assert_eq!(m.permissions().mode() & 0o777, 0o600);
             }
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_resumes_chain_across_restarts_and_detects_tampering() {
+        let dir = std::env::temp_dir().join(format!("nemo-audit-resume-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("audit.jsonl");
+
+        let make_input = |i: usize| AuditInput {
+            actor: "test".into(),
+            layer: 2,
+            tool: "policy_manage".into(),
+            action: format!("op_{i}"),
+            scope: "4ndres30/nemo-gate".into(),
+            keys_affected: vec![],
+            decision: "allow".into(),
+            deny_reason: None,
+            exit_code: Some(0),
+            duration_ms: 1,
+        };
+
+        {
+            let l1 = AuditLogger::new(path.clone(), 1024 * 1024, 3);
+            for i in 1..=3 {
+                let ev = l1.append(make_input(i));
+                assert!(ev.is_ok());
+            }
+        }
+        {
+            let l2 = AuditLogger::new(path.clone(), 1024 * 1024, 3);
+            let ev4 = l2.append(make_input(4));
+            assert!(ev4.is_ok());
+            if let Ok(e) = ev4 {
+                assert_eq!(e.seq, 4);
+                assert_ne!(e.prev_hash, "GENESIS");
+            }
+            let ev5 = l2.append(make_input(5));
+            assert!(ev5.is_ok());
+            if let Ok(e) = ev5 {
+                assert_eq!(e.seq, 5);
+            }
+        }
+        assert_eq!(AuditLogger::verify_chain(&path).ok(), Some(5));
+
+        // Manipular una linea debe romper verify_chain.
+        let raw = fs::read_to_string(&path).unwrap_or_default();
+        let tampered = raw.replacen("op_2", "op_X", 1);
+        assert!(fs::write(&path, tampered).is_ok());
+        assert!(AuditLogger::verify_chain(&path).is_err());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

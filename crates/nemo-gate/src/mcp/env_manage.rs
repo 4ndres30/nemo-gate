@@ -1,7 +1,7 @@
 #![deny(warnings, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! Gestion ciega de archivos `.env` (`env_manage`) en 4 scopes cerrados
-//! (`wa_meta`, `mp_silicio`, `ta_silicio`, `nemo_gate`) con escritura atomica `0600`,
+//! Gestion ciega de archivos `.env` (`env_manage`) en 5 scopes cerrados
+//! (`wa_meta`, `wa_supabase`, `mp_silicio`, `ta_silicio`, `nemo_gate`) con escritura atomica `0600`,
 //! anti-symlink `O_NOFOLLOW`, bloqueo inmutable de `NEMO_GATE_TOKEN` y auditoria WAL.
 //! Nunca devuelve valores de secretos.
 
@@ -23,6 +23,7 @@ const IMMUTABLE_KEYS: &[&str] = &["NEMO_GATE_TOKEN"];
 #[serde(rename_all = "snake_case")]
 pub enum EnvScope {
     WaMeta,
+    WaSupabase,
     MpSilicio,
     TaSilicio,
     NemoGate,
@@ -32,6 +33,7 @@ impl EnvScope {
     const fn as_str(self) -> &'static str {
         match self {
             Self::WaMeta => "wa_meta",
+            Self::WaSupabase => "wa_supabase",
             Self::MpSilicio => "mp_silicio",
             Self::TaSilicio => "ta_silicio",
             Self::NemoGate => "nemo_gate",
@@ -39,20 +41,54 @@ impl EnvScope {
     }
 
     fn resolve_path(self) -> Result<PathBuf, GateError> {
-        let (env_var, rel) = match self {
-            Self::WaMeta => ("NEMO_ENV_WA_META", ".config/wa-silicio/wa.env"),
-            Self::MpSilicio => ("NEMO_ENV_MP_SILICIO", ".config/mp-silicio/mp.env"),
-            Self::TaSilicio => ("NEMO_ENV_TA_SILICIO", ".config/ta-silicio/ta.env"),
-            Self::NemoGate => ("NEMO_ENV_NEMO_GATE", ".config/nemo-gate/nemo-gate.env"),
+        let (env_vars, primary_rel, legacy_rel): (&[&str], &str, Option<&str>) = match self {
+            Self::WaMeta => (
+                &["NEMO_ENV_WA_META", "META_ENV_FILE"],
+                ".config/wa-silicio/meta.env",
+                None,
+            ),
+            Self::WaSupabase => (
+                &["NEMO_ENV_WA_SUPABASE"],
+                ".config/wa-silicio/supabase.env",
+                None,
+            ),
+            Self::MpSilicio => (
+                &["NEMO_ENV_MP_SILICIO"],
+                ".config/mp-silicio/env",
+                Some(".config/mp-silicio/mp.env"),
+            ),
+            Self::TaSilicio => (
+                &["NEMO_ENV_TA_SILICIO"],
+                ".config/ta-silicio/env",
+                Some(".config/ta-silicio/ta.env"),
+            ),
+            Self::NemoGate => (
+                &["NEMO_ENV_NEMO_GATE"],
+                ".config/nemo-gate/env",
+                Some(".config/nemo-gate/nemo-gate.env"),
+            ),
         };
-        if let Ok(override_path) = env::var(env_var) {
-            let trimmed = override_path.trim();
-            if !trimmed.is_empty() {
-                return Ok(PathBuf::from(trimmed));
+        for env_var in env_vars {
+            if let Ok(override_path) = env::var(env_var) {
+                let trimmed = override_path.trim();
+                if !trimmed.is_empty() {
+                    return Ok(PathBuf::from(trimmed));
+                }
             }
         }
         let home = env::var("HOME").map_err(|_| GateError::PolicyDenied("HOME no definido".into()))?;
-        Ok(PathBuf::from(home).join(rel))
+        let base = PathBuf::from(home);
+        let primary = base.join(primary_rel);
+        if primary.exists() {
+            return Ok(primary);
+        }
+        if let Some(leg) = legacy_rel {
+            let legacy = base.join(leg);
+            if legacy.exists() {
+                return Ok(legacy);
+            }
+        }
+        Ok(primary)
     }
 }
 
@@ -81,13 +117,13 @@ pub struct EnvManageParams {
 pub fn env_manage_tool_schema() -> Value {
     json!({
         "name": "env_manage",
-        "description": "Gestion ciega de .env (4 scopes, 0600 atomico, sin exponer valores, NEMO_GATE_TOKEN inmutable).",
+        "description": "Gestion ciega de .env (5 scopes, 0600 atomico, sin exponer valores, NEMO_GATE_TOKEN inmutable).",
         "inputSchema": {
             "type": "object",
             "required": ["action", "scope"],
             "properties": {
                 "action": { "type": "string", "enum": ["list_keys", "check_keys", "set_key", "unset_key"] },
-                "scope": { "type": "string", "enum": ["wa_meta", "mp_silicio", "ta_silicio", "nemo_gate"] },
+                "scope": { "type": "string", "enum": ["wa_meta", "wa_supabase", "mp_silicio", "ta_silicio", "nemo_gate"] },
                 "key": { "type": "string" },
                 "value": { "type": "string" },
                 "keys": { "type": "array", "items": { "type": "string" }, "maxItems": 32 }
@@ -209,7 +245,7 @@ fn write_env_atomic_0600(path: &Path, map: &BTreeMap<String, String>) -> Result<
 }
 
 fn audit_env_op(action: &str, scope: EnvScope, key: &str, ok: bool) {
-    if let Some(logger) = AuditLogger::default_host_logger() {
+    if let Some(logger) = AuditLogger::shared_host_logger() {
         let _ = logger.append(AuditInput {
             actor: "mcp".to_string(),
             layer: 3,
@@ -360,5 +396,20 @@ mod tests {
         assert!(handle_env_manage_in_path(&blocked_p, &env_file).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn env_manage_schema_exposes_five_canonical_scopes() {
+        let s = env_manage_tool_schema();
+        let scopes = s
+            .pointer("/inputSchema/properties/scope/enum")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let names: Vec<&str> = scopes.iter().filter_map(|v| v.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["wa_meta", "wa_supabase", "mp_silicio", "ta_silicio", "nemo_gate"]
+        );
     }
 }

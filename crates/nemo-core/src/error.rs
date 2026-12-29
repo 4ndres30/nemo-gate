@@ -43,6 +43,14 @@ pub enum GateError {
     GateSecBlock(String),
     #[error("E_INVALID_PARAMS: {0}")]
     InvalidParams(String),
+    #[error("E_DAEMON_UNREACHABLE: {0}")]
+    DaemonUnreachable(String),
+    #[error("E_SERIALIZATION: {0}")]
+    Serialization(String),
+    #[error("E_SANDBOX_DENIED: {0}")]
+    SandboxDenied(String),
+    #[error("E_CTOK_REQUIRED: {0}")]
+    CtokRequired(String),
 }
 
 impl GateError {
@@ -67,6 +75,10 @@ impl GateError {
             GateError::GateBuildFail(_) => "GATE_BUILD_FAIL",
             GateError::GateSecBlock(_) => "GATE_SEC_BLOCK",
             GateError::InvalidParams(_) => "E_INVALID_PARAMS",
+            GateError::DaemonUnreachable(_) => "E_DAEMON_UNREACHABLE",
+            GateError::Serialization(_) => "E_SERIALIZATION",
+            GateError::SandboxDenied(_) => "E_SANDBOX_DENIED",
+            GateError::CtokRequired(_) => "E_CTOK_REQUIRED",
         }
     }
 
@@ -74,10 +86,26 @@ impl GateError {
     pub fn retry_policy(&self) -> &'static str {
         match self {
             GateError::ConcurrencyCap(_) => "YES:WAIT15",
+            GateError::DaemonUnreachable(_) => "YES:WAIT5",
             GateError::StateCas(_) | GateError::OcJobTimeout(_) | GateError::GateBuildFail(_) => {
                 "YES:1"
             }
             _ => "NO",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_error_codes_and_retry_policies() {
+        assert_eq!(GateError::DaemonUnreachable("x".into()).code(), "E_DAEMON_UNREACHABLE");
+        assert_eq!(GateError::DaemonUnreachable("x".into()).retry_policy(), "YES:WAIT5");
+        assert_eq!(GateError::Serialization("x".into()).code(), "E_SERIALIZATION");
+        assert_eq!(GateError::SandboxDenied("x".into()).code(), "E_SANDBOX_DENIED");
+        assert_eq!(GateError::CtokRequired("x".into()).code(), "E_CTOK_REQUIRED");
+        assert_eq!(GateError::CtokRequired("x".into()).retry_policy(), "NO");
     }
 }

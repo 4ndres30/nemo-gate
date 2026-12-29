@@ -103,6 +103,8 @@ struct PolicyManageParams {
     #[serde(default)]
     human_gate_paths: Option<Vec<String>>,
     #[serde(default)]
+    mutually_exclusive_domains: Option<Vec<Vec<String>>>,
+    #[serde(default)]
     expected_hash: Option<String>,
     #[serde(default)]
     yaml_content: Option<String>,
@@ -126,6 +128,10 @@ pub fn policy_manage_tool_schema() -> Value {
                 "status": { "type": "string", "enum": ["ACTIVE", "ARCHIVED", "R&D_ISOLATED"] },
                 "allowed_env": { "type": "array", "items": { "type": "string" } },
                 "human_gate_paths": { "type": "array", "items": { "type": "string" } },
+                "mutually_exclusive_domains": {
+                    "type": "array",
+                    "items": { "type": "array", "items": { "type": "string" } }
+                },
                 "expected_hash": { "type": "string" },
                 "yaml_content": { "type": "string" }
             },
@@ -155,7 +161,7 @@ fn is_self_repo(slug: &str) -> bool {
 }
 
 fn audit_policy_op(action: &str, scope: &str, decision: &str, deny_reason: Option<String>) {
-    let Some(logger) = AuditLogger::default_host_logger() else {
+    let Some(logger) = AuditLogger::shared_host_logger() else {
         return;
     };
     let _ = logger.append(AuditInput {
@@ -176,9 +182,9 @@ fn commit_policy_atomic(
     policy_path: &Path,
     orig_text: &str,
     new_text: &str,
-) -> Result<String, GateError> {
+) -> Result<(String, Policy), GateError> {
     // Pre-validacion estricta con el compilador de politica antes de tocar disco.
-    Policy::load_from_text(new_text)?;
+    let compiled = Policy::load_from_text(new_text)?;
 
     let bak_path = policy_path.with_file_name(".policy.yaml.bak");
     let _ = fs::write(&bak_path, orig_text.as_bytes());
@@ -200,13 +206,13 @@ fn commit_policy_atomic(
         GateError::PolicyDenied(format!("no se pudo reemplazar policy.yaml: {e}"))
     })?;
 
-    Ok(hash_hex(new_text.as_bytes()))
+    Ok((hash_hex(new_text.as_bytes()), compiled))
 }
 
 pub(crate) fn apply_policy_manage_on_path(
     policy_path: &Path,
     params: Value,
-) -> Result<(Value, bool), GateError> {
+) -> Result<(Value, Option<(Policy, String)>), GateError> {
     let p: PolicyManageParams = serde_json::from_value(params).map_err(|e| {
         GateError::InvalidParams(format!("parametros policy_manage invalidos: {e}"))
     })?;
@@ -227,7 +233,7 @@ pub(crate) fn apply_policy_manage_on_path(
                 "repos_count": compiled.allowed_repos.len(),
                 "hash_fnv1a64": hash_hex(text.as_bytes()),
             }),
-            false,
+            None,
         ));
     }
 
@@ -251,7 +257,7 @@ pub(crate) fn apply_policy_manage_on_path(
                 "auto_merge_limits": doc.auto_merge_limits,
                 "forbidden_paths": doc.forbidden_paths,
             }),
-            false,
+            None,
         ));
     }
 
@@ -268,7 +274,7 @@ pub(crate) fn apply_policy_manage_on_path(
         let bak_text = fs::read_to_string(&bak_path).map_err(|e| {
             GateError::PolicyDenied(format!("no se pudo leer .policy.yaml.bak: {e}"))
         })?;
-        let new_hash = commit_policy_atomic(policy_path, &orig_text, &bak_text)?;
+        let (new_hash, compiled) = commit_policy_atomic(policy_path, &orig_text, &bak_text)?;
         audit_policy_op("rollback_backup", POLICY_PATH, "allow", None);
         return Ok((
             serde_json::json!({
@@ -277,7 +283,7 @@ pub(crate) fn apply_policy_manage_on_path(
                 "prev_hash": current_hash,
                 "new_hash": new_hash,
             }),
-            true,
+            Some((compiled, bak_text)),
         ));
     }
 
@@ -338,6 +344,9 @@ pub(crate) fn apply_policy_manage_on_path(
                 if let Some(hg) = p.human_gate_paths {
                     existing.human_gate_paths = hg;
                 }
+                if let Some(doms) = p.mutually_exclusive_domains {
+                    existing.mutually_exclusive_domains = doms;
+                }
             } else {
                 doc.allowed_repos.push(RawRepoEntry {
                     name: slug_str.clone(),
@@ -346,7 +355,7 @@ pub(crate) fn apply_policy_manage_on_path(
                     read_only: p.read_only.unwrap_or(false),
                     status: parsed_status.unwrap_or(RawRepoStatus::Active),
                     human_gate_paths: p.human_gate_paths.unwrap_or_default(),
-                    mutually_exclusive_domains: Vec::new(),
+                    mutually_exclusive_domains: p.mutually_exclusive_domains.unwrap_or_default(),
                     allowed_env: p.allowed_env.unwrap_or_default(),
                 });
             }
@@ -418,11 +427,9 @@ pub(crate) fn apply_policy_manage_on_path(
     let new_text = serde_yml::to_string(&doc).map_err(|e| {
         GateError::PolicyDenied(format!("no se pudo serializar policy.yaml: {e}"))
     })?;
-    let new_hash = commit_policy_atomic(policy_path, &orig_text, &new_text)?;
+    let (new_hash, compiled) = commit_policy_atomic(policy_path, &orig_text, &new_text)?;
     audit_policy_op(action_name, &slug_str, "allow", None);
 
-    // Confirmar compilacion de estado para el retorno
-    let compiled = Policy::load_from_text(&new_text)?;
     let effective_status = compiled
         .allowed_repos
         .get(&slug_str.to_ascii_lowercase())
@@ -443,16 +450,34 @@ pub(crate) fn apply_policy_manage_on_path(
             "new_hash": new_hash,
             "repos_count": doc.allowed_repos.len(),
         }),
-        true,
+        Some((compiled, new_text)),
     ))
+}
+
+/// Registra un repositorio nuevo en `policy.yaml` de forma transaccional y actualiza
+/// el LKG en memoria sin vaciar la cache (usado por `repo_ops::create_repo`).
+pub(crate) async fn register_repo_in_policy(
+    state: &AppState,
+    slug: &str,
+    local_path: &str,
+) -> Result<(), GateError> {
+    let params = serde_json::json!({
+        "action": "upsert_repo",
+        "repo": slug,
+        "local_path": local_path,
+        "auto_merge": false
+    });
+    let _ = handle_policy_manage(state, params).await?;
+    Ok(())
 }
 
 pub async fn handle_policy_manage(state: &AppState, params: Value) -> Result<Value, GateError> {
     let lock = state.repo_lock("__policy__");
     let _guard = lock.lock().await;
-    let (res, mutated) = apply_policy_manage_on_path(Path::new(POLICY_PATH), params)?;
-    if mutated {
-        state.policy_cache.clear();
+    let policy_path = Path::new(POLICY_PATH);
+    let (res, updated) = apply_policy_manage_on_path(policy_path, params)?;
+    if let Some((compiled, new_text)) = updated {
+        state.update_policy_cache(policy_path, compiled, new_text.as_bytes());
     }
     Ok(res)
 }
@@ -478,9 +503,11 @@ mod tests {
         let ppath = dir.join("policy.yaml");
         assert!(fs::write(&ppath, sample_policy_yaml(&ws)).is_ok());
 
-        let (insp, mutated) =
-            apply_policy_manage_on_path(&ppath, serde_json::json!({"action": "inspect"})).ok().unwrap_or_default();
-        assert!(!mutated);
+        let (insp, updated) =
+            apply_policy_manage_on_path(&ppath, serde_json::json!({"action": "inspect"}))
+                .ok()
+                .unwrap_or_else(|| (Value::Null, None));
+        assert!(updated.is_none());
         let hash = insp
             .get("hash_fnv1a64")
             .and_then(Value::as_str)
@@ -511,8 +538,8 @@ mod tests {
             }),
         );
         assert!(up.is_ok());
-        let (up_val, mutated) = up.ok().unwrap_or_default();
-        assert!(mutated);
+        let (up_val, updated) = up.ok().unwrap_or_else(|| (Value::Null, None));
+        assert!(updated.is_some());
         assert_eq!(up_val.get("repos_count").and_then(Value::as_u64), Some(2));
 
         // Rollback restores 1 repo
@@ -520,6 +547,47 @@ mod tests {
         assert!(rb.is_ok());
         let after = fs::read_to_string(&ppath).unwrap_or_default();
         assert!(!after.contains("demo-app"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn policy_manage_preserves_lkg_cache_without_clearing() {
+        let state = match AppState::new(None) {
+            Ok(s) => s,
+            Err(e) => unreachable!("AppState::new fallo: {e:?}"),
+        };
+        let dir = std::env::temp_dir().join(format!("nemo_lkg_inplace_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        assert!(fs::create_dir_all(&ws).is_ok());
+        let ppath = dir.join("policy.yaml");
+        assert!(fs::write(&ppath, sample_policy_yaml(&ws)).is_ok());
+
+        let initial = state.load_policy_from_path(&ppath);
+        assert!(initial.is_ok());
+
+        // Mutacion valida actualiza LKG in-place.
+        let up = apply_policy_manage_on_path(
+            &ppath,
+            serde_json::json!({
+                "action": "upsert_repo",
+                "repo": "4ndres30/demo-lkg",
+                "local_path": format!("{}/demo-lkg", ws.display())
+            }),
+        );
+        assert!(up.is_ok());
+        if let Ok((_, Some((compiled, text)))) = up {
+            state.update_policy_cache(&ppath, compiled, text.as_bytes());
+        }
+
+        // Si el disco se corrompe justo despues, la cache LKG conserva demo-lkg.
+        assert!(fs::write(&ppath, ":::broken:::").is_ok());
+        let loaded = state.load_policy_from_path(&ppath);
+        assert!(loaded.is_ok());
+        if let Ok(pol) = loaded {
+            let slug = RepoSlug::new("4ndres30/demo-lkg").ok();
+            assert!(slug.as_ref().is_some_and(|s| pol.validate_repo(s).is_ok()));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -76,21 +76,6 @@ fn validar_nombre(name: &str) -> Result<(), GateError> {
     Ok(())
 }
 
-fn validar_ruta(path: &str, policy: &Policy) -> Result<(), GateError> {
-    if path.is_empty() {
-        return Err(GateError::PolicyDenied("ruta vacia".into()));
-    }
-    if path.split('/').any(|c| c == "..") {
-        return Err(GateError::PolicyDenied(format!(
-            "ruta insegura (..): {path}"
-        )));
-    }
-    if path == ".git" || path.starts_with(".git/") || policy.forbidden.is_match(path) {
-        return Err(GateError::PolicyDenied(format!("ruta prohibida: {path}")));
-    }
-    Ok(())
-}
-
 fn run_git(dir: &Path, args: &[&str]) -> Result<std::process::Output, GateError> {
     Command::new("git")
         .args(args)
@@ -164,52 +149,25 @@ pub async fn create_repo(state: &AppState, params: Value) -> Result<Value, GateE
         let out = run_git(&target_dir, &["remote", "add", "origin", &created.clone_url])?;
         check_ok(&out, "git remote add")?;
     }
-    let policy_path = std::path::Path::new("policy.yaml");
-    let mut text = fs::read_to_string(policy_path)
-        .map_err(|e| GateError::PolicyDenied(format!("no se pudo leer policy.yaml: {e}")))?;
-    let orig_text = text.clone();
-    let marker = "allowed_repos:\n";
-    let pos = text
-        .find(marker)
-        .ok_or_else(|| GateError::PolicyDenied("allowed_repos no encontrado".into()))?;
-    text.insert_str(
-        pos + marker.len(),
-        &format!(
-            "\n  - name: \"{slug_str}\"\n    local_path: \"{}\"\n    auto_merge: false",
-            target_dir.display()
-        ),
-    );
-    Policy::load_from_text(&text)?;
-    let _ = fs::write(policy_path.with_file_name(".policy.yaml.bak"), &orig_text);
-    let tmp_policy = policy_path.with_file_name(".policy.yaml.tmp");
-    let mut f = fs::File::create(&tmp_policy)
-        .map_err(|e| GateError::PolicyDenied(format!("no se pudo crear temporal policy: {e}")))?;
-    std::io::Write::write_all(&mut f, text.as_bytes())
-        .map_err(|e| GateError::PolicyDenied(format!("no se pudo escribir temporal policy: {e}")))?;
-    f.sync_all()
-        .map_err(|e| GateError::PolicyDenied(format!("no se pudo sincronizar temporal policy: {e}")))?;
-    fs::rename(&tmp_policy, policy_path)
-        .map_err(|e| GateError::PolicyDenied(format!("no se pudo reemplazar policy.yaml: {e}")))?;
-    state.policy_cache.clear();
+    crate::mcp::policy_manage::register_repo_in_policy(
+        state,
+        &slug_str,
+        &target_dir.to_string_lossy(),
+    )
+    .await?;
     serde_json::to_value(&CreateRepoResult {
         repo: slug_str,
         local_path: target_dir.to_string_lossy().to_string(),
         remote_created,
         clone_url,
     })
-    .map_err(|e| GateError::GithubApi(format!("serializacion fallo: {e}")))
-}
-
-fn is_policy_yaml_path(path: &str) -> bool {
-    let norm = path.replace('\\', "/");
-    let trimmed = norm.trim_start_matches("./");
-    trimmed == "policy.yaml" || Path::new(trimmed).file_name().is_some_and(|n| n == "policy.yaml")
+    .map_err(|e| GateError::Serialization(format!("serializacion fallo: {e}")))
 }
 
 pub async fn file_write(state: &AppState, params: Value) -> Result<Value, GateError> {
     let p: FileWriteParams = serde_json::from_value(params)
         .map_err(|e| GateError::InvalidParams(format!("parametros file_write invalidos: {e}")))?;
-    if is_policy_yaml_path(&p.path) {
+    if Policy::is_policy_file(&p.path) {
         return Err(GateError::PolicyDirectWriteForbidden(
             "escritura directa sobre policy.yaml prohibida; usa policy_manage".into(),
         ));
@@ -244,11 +202,11 @@ pub async fn file_write(state: &AppState, params: Value) -> Result<Value, GateEr
     let repo_root = policy
         .local_path(&slug)
         .ok_or_else(|| GateError::PolicyDenied(format!("repo sin local_path: {slug_str}")))?;
-    validar_ruta(&p.path, &policy)?;
+    let norm_path = policy.normalize_and_check_rel_path(&p.path)?;
     let repo_lock = state.repo_lock(slug.as_str());
     let _guard = repo_lock.lock().await;
     let root_path = Path::new(repo_root);
-    let full_path = reject_symlink_ancestors(root_path, &p.path)?;
+    let full_path = reject_symlink_ancestors(root_path, &norm_path)?;
 
     if let Some(ref exp) = p.expected_hash {
         let cur_hash = if full_path.exists() {
@@ -259,20 +217,18 @@ pub async fn file_write(state: &AppState, params: Value) -> Result<Value, GateEr
         };
         if exp != &cur_hash {
             return Err(GateError::StateCas(format!(
-                "CAS mismatch en {}: esperado='{exp}', actual='{cur_hash}'",
-                p.path
+                "CAS mismatch en {norm_path}: esperado='{exp}', actual='{cur_hash}'"
             )));
         }
     }
 
-    let hash_fnv1a64 = write_atomic_nofollow(root_path, &p.path, &payload)?;
+    let hash_fnv1a64 = write_atomic_nofollow(root_path, &norm_path, &payload)?;
     let mut committed = false;
     if let Some(msg) = &p.commit_message {
         if !msg.is_empty() {
-            let rel = p.path.replace('\\', "/");
-            let out = run_git(root_path, &["add", "--", &rel])?;
+            let out = run_git(root_path, &["add", "--", &norm_path])?;
             check_ok(&out, "git add")?;
-            let out = run_git(root_path, &["commit", "-m", msg])?;
+            let out = run_git(root_path, &["commit", "-m", msg, "--", &norm_path])?;
             check_ok(&out, "git commit")?;
             committed = true;
         }
@@ -280,10 +236,10 @@ pub async fn file_write(state: &AppState, params: Value) -> Result<Value, GateEr
     state.index_cache.remove(slug.as_str());
     serde_json::to_value(&FileWriteResult {
         repo: p.repo,
-        path: p.path,
+        path: norm_path,
         committed,
         hash_fnv1a64,
         bytes: payload.len(),
     })
-    .map_err(|e| GateError::GithubApi(format!("serializacion fallo: {e}")))
+    .map_err(|e| GateError::Serialization(format!("serializacion fallo: {e}")))
 }

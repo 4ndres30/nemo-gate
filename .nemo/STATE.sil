@@ -1,13 +1,13 @@
 @state
 format = sil/1
 repo = 4ndres30/nemo-gate
-phase = L6_DONE
-next_phase = PROD_LIVE_LENOVO_80SX
+phase = V2_L0_DONE
+next_phase = V2_L1_BWRAP_SILICON
 host = LENOVO_80SX
 tools_mcp = 38/38
 tools_list_bytes = <=15360
-tests = 159/159
+tests = 166/166
 clippy = 0_warnings
 gitleaks = 0_leaks
-last_lote = L6 (CI gate 38 tools <=15360B, compact_tool_entry en schema.rs, sync MAP/STATE/PLAN_CONTROL_TOTAL.sil, build_silicon release)
-next_lote = NONE (Plan Maestro L0-L6 cerrado)
+last_lote = V2-L0 (P0 anti-bypass ./env, LKG in-place ino+fnv1a, AuditLogger singleton+resume+verify_chain, env_manage 5 canonical scopes, typed GateError, policy.yaml cleanup Web-IA-studio-2)
+next_lote = V2-L1 (bwrap mask .env/.key/.pem + cgroup scope + unify heavy_proc_sem=2 + max_blocking_threads=4 + split opencode_delta.rs)

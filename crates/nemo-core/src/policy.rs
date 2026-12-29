@@ -139,11 +139,15 @@ fn normalize_lexical_abs(raw: &str, label: &str) -> Result<PathBuf, GateError> {
 }
 
 fn normalize_rel_path(raw: &str) -> String {
-    let mut s = raw.replace('\\', "/");
-    while let Some(stripped) = s.strip_prefix("./") {
-        s = stripped.to_string();
+    let replaced = raw.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in replaced.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        parts.push(seg);
     }
-    s
+    parts.join("/")
 }
 
 impl Policy {
@@ -326,6 +330,73 @@ impl Policy {
     pub fn local_path(&self, slug: &RepoSlug) -> Option<&str> {
         self.repo_policy(slug)
             .and_then(|p| p.local_path.as_deref())
+    }
+
+    /// Devuelve las variables de entorno permitidas para `slug` (busqueda case-insensitive).
+    pub fn allowed_env(&self, slug: &RepoSlug) -> Vec<String> {
+        self.repo_policy(slug)
+            .map(|p| p.allowed_env.clone())
+            .unwrap_or_default()
+    }
+
+    /// Devuelve true si la ruta relativa apunta a `policy.yaml` tras normalizar separadores y `./`.
+    pub fn is_policy_file(raw: &str) -> bool {
+        let norm = normalize_rel_path(raw);
+        norm == "policy.yaml"
+            || Path::new(&norm)
+                .file_name()
+                .is_some_and(|n| n == "policy.yaml")
+    }
+
+    /// Normaliza una ruta relativa (`\` -> `/`, colapsa `.`) y valida contra escapes (`..`, absoluta),
+    /// escritura directa en `policy.yaml`, `.git/**` y `forbidden_paths`.
+    pub fn normalize_and_check_rel_path(&self, raw: &str) -> Result<String, GateError> {
+        if raw.is_empty() || raw.contains('\0') {
+            return Err(GateError::PolicyDenied("ruta vacia o invalida".into()));
+        }
+        let replaced = raw.replace('\\', "/");
+        if replaced.starts_with('/') {
+            return Err(GateError::PolicyDenied(format!(
+                "ruta absoluta prohibida: {raw}"
+            )));
+        }
+        let mut segments: Vec<String> = Vec::new();
+        for comp in Path::new(&replaced).components() {
+            match comp {
+                Component::Normal(seg) => {
+                    segments.push(seg.to_string_lossy().into_owned());
+                }
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(GateError::PolicyDenied(format!(
+                        "ruta insegura fuera de repo: {raw}"
+                    )));
+                }
+            }
+        }
+        if segments.is_empty() {
+            return Err(GateError::PolicyDenied(format!("ruta vacia: {raw}")));
+        }
+        let norm = segments.join("/");
+        if Self::is_policy_file(&norm) {
+            return Err(GateError::PolicyDirectWriteForbidden(
+                "edicion directa sobre policy.yaml prohibida; usa policy_manage".into(),
+            ));
+        }
+        let basename_forbidden = Path::new(&norm)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| {
+                (name == ".env" || name.starts_with(".env.")) && self.forbidden.is_match(name)
+            });
+        if norm == ".git"
+            || norm.starts_with(".git/")
+            || self.forbidden.is_match(&norm)
+            || basename_forbidden
+        {
+            return Err(GateError::PolicyDenied(format!("ruta prohibida: {norm}")));
+        }
+        Ok(norm)
     }
 
     /// Resuelve una ruta relativa dentro de un repositorio de forma segura.
@@ -863,5 +934,60 @@ forbidden_paths: []
         let policy = require_ok(Policy::load_from_text(clean));
         let lower = require_ok(RepoSlug::new("4ndres30/web-ia-studio"));
         assert!(policy.validate_repo(&lower).is_ok());
+    }
+
+    #[test]
+    fn normalize_and_check_rel_path_blocks_dot_slash_backslash_git_and_policy() {
+        let policy = require_ok(Policy::load_from_text(&sample_policy_text()));
+        for forbidden in [
+            "./.env",
+            ".\\.env",
+            "sub/./.env",
+            "./.git/config",
+            ".git",
+            "../.env",
+            "/etc/passwd",
+            "",
+            ".",
+        ] {
+            let err = policy.normalize_and_check_rel_path(forbidden);
+            assert!(err.is_err(), "esperaba rechazo para '{forbidden}'");
+            if let Err(e) = err {
+                assert_eq!(e.code(), "E_POLICY_DENIED", "ruta '{forbidden}'");
+            }
+        }
+        for pol in ["policy.yaml", "./policy.yaml", "sub/./policy.yaml", ".\\policy.yaml"] {
+            let err = policy.normalize_and_check_rel_path(pol);
+            assert!(err.is_err(), "esperaba E_POLICY_DIRECT_WRITE_FORBIDDEN para '{pol}'");
+            if let Err(e) = err {
+                assert_eq!(e.code(), "E_POLICY_DIRECT_WRITE_FORBIDDEN");
+            }
+        }
+        assert_eq!(
+            require_ok(policy.normalize_and_check_rel_path("./src/./lib.rs")),
+            "src/lib.rs"
+        );
+    }
+
+    #[test]
+    fn allowed_env_resolves_case_insensitive_slug() {
+        let text = r#"
+version: 1
+allowed_repos:
+  - name: "4ndres30/Web-IA-Studio"
+    allowed_env:
+      - "CLOUDFLARE_API_TOKEN"
+auto_merge_limits:
+  max_lines: 10
+  max_files: 2
+  allowed_branch_prefixes: []
+forbidden_paths: []
+"#;
+        let policy = require_ok(Policy::load_from_text(text));
+        let slug = require_ok(RepoSlug::new("4ndres30/web-ia-studio"));
+        assert_eq!(
+            policy.allowed_env(&slug),
+            vec!["CLOUDFLARE_API_TOKEN".to_string()]
+        );
     }
 }

@@ -18,7 +18,7 @@ mod local_gate;
 mod meta_graph;
 mod mp_dispatch;
 mod opencode;
-mod policy_manage;
+pub(crate) mod policy_manage;
 pub(crate) mod proc_util;
 mod sandbox;
 mod schema;
@@ -88,13 +88,28 @@ pub(crate) fn normalize_slug(repo: &str) -> String {
     }
 }
 
-/// Entrada en cache de policy.yaml con su firma (mtime, len) para invalidar
-/// el cache cuando el fichero cambia.
+/// Entrada en cache de policy.yaml con su firma `(mtime, len, ino, hash_fnv1a64)`
+/// para invalidar el cache sin colisiones y preservar siempre LKG en RAM.
 #[derive(Clone)]
 pub struct CachedPolicy {
     policy: Arc<Policy>,
     mtime: std::time::SystemTime,
     len: u64,
+    ino: u64,
+    hash_fnv1a64: u64,
+}
+
+fn metadata_inode(meta: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0
+    }
 }
 
 /// Estado compartido de la aplicacion.
@@ -340,16 +355,45 @@ impl AppState {
         self.load_policy_from_path(Path::new(POLICY_PATH))
     }
 
+    /// Actualiza atomicamente la entrada LKG en RAM sin borrar nunca la cache activa.
+    pub(crate) fn update_policy_cache(&self, path: &Path, policy: Policy, raw_bytes: &[u8]) {
+        let cache_key = path.to_string_lossy().to_string();
+        let (mtime, len, ino) = match std::fs::metadata(path) {
+            Ok(m) => (
+                m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+                m.len(),
+                metadata_inode(&m),
+            ),
+            Err(_) => (std::time::SystemTime::UNIX_EPOCH, raw_bytes.len() as u64, 0),
+        };
+        let hash_fnv1a64 = Self::fnv1a_64(raw_bytes);
+        self.policy_cache.insert(
+            cache_key,
+            CachedPolicy {
+                policy: Arc::new(policy),
+                mtime,
+                len,
+                ino,
+                hash_fnv1a64,
+            },
+        );
+    }
+
     pub(crate) fn load_policy_from_path(&self, path: &Path) -> Result<Policy, GateError> {
         let cache_key = path.to_string_lossy().to_string();
-        let lkg = self
-            .policy_cache
-            .get(&cache_key)
-            .map(|cached| (Arc::clone(&cached.policy), cached.mtime, cached.len));
+        let lkg = self.policy_cache.get(&cache_key).map(|cached| {
+            (
+                Arc::clone(&cached.policy),
+                cached.mtime,
+                cached.len,
+                cached.ino,
+                cached.hash_fnv1a64,
+            )
+        });
         let metadata = match std::fs::metadata(path) {
             Ok(m) => m,
             Err(error) => {
-                if let Some((policy, _, _)) = lkg {
+                if let Some((policy, _, _, _, _)) = lkg {
                     eprintln!("[policy] error metadata {}: {error}; usando LKG", path.display());
                     return Ok((*policy).clone());
                 }
@@ -359,21 +403,55 @@ impl AppState {
         };
         let mtime = metadata.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
         let len = metadata.len();
-        if let Some((policy, cached_mtime, cached_len)) = &lkg {
-            if *cached_mtime == mtime && *cached_len == len {
+        let ino = metadata_inode(&metadata);
+        if let Some((policy, cached_mtime, cached_len, cached_ino, _)) = &lkg {
+            if *cached_mtime == mtime && *cached_len == len && *cached_ino == ino {
                 return Ok((**policy).clone());
             }
         }
-        let parsed = std::fs::read_to_string(path)
-            .map_err(|e| GateError::PolicyDenied(format!("no se pudo leer {}: {e}", path.display())))
-            .and_then(|text| Policy::load_from_text(&text));
-        match parsed {
+        let raw_text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) => {
+                if let Some((policy, _, _, _, _)) = lkg {
+                    eprintln!("[policy] error leyendo {} ({e}); usando LKG", path.display());
+                    return Ok((*policy).clone());
+                }
+                let err = GateError::PolicyDenied(format!("no se pudo leer {}: {e}", path.display()));
+                return self.load_policy_backup(path, &cache_key, err);
+            }
+        };
+        let hash_fnv1a64 = Self::fnv1a_64(raw_text.as_bytes());
+        if let Some((policy, _, _, _, cached_hash)) = &lkg {
+            if *cached_hash == hash_fnv1a64 {
+                self.policy_cache.insert(
+                    cache_key,
+                    CachedPolicy {
+                        policy: Arc::clone(policy),
+                        mtime,
+                        len,
+                        ino,
+                        hash_fnv1a64,
+                    },
+                );
+                return Ok((**policy).clone());
+            }
+        }
+        match Policy::load_from_text(&raw_text) {
             Ok(policy) => {
-                self.policy_cache.insert(cache_key, CachedPolicy { policy: Arc::new(policy.clone()), mtime, len });
+                self.policy_cache.insert(
+                    cache_key,
+                    CachedPolicy {
+                        policy: Arc::new(policy.clone()),
+                        mtime,
+                        len,
+                        ino,
+                        hash_fnv1a64,
+                    },
+                );
                 Ok(policy)
             }
             Err(err) => {
-                if let Some((policy, _, _)) = lkg {
+                if let Some((policy, _, _, _, _)) = lkg {
                     eprintln!("[policy] error recargando {} ({err}); usando LKG", path.display());
                     return Ok((*policy).clone());
                 }
@@ -387,7 +465,16 @@ impl AppState {
         if let Ok(text) = std::fs::read_to_string(&bak) {
             if let Ok(policy) = Policy::load_from_text(&text) {
                 eprintln!("[policy] usando respaldo {} tras fallo ({orig_err})", bak.display());
-                self.policy_cache.insert(cache_key.to_string(), CachedPolicy { policy: Arc::new(policy.clone()), mtime: std::time::SystemTime::UNIX_EPOCH, len: 0 });
+                self.policy_cache.insert(
+                    cache_key.to_string(),
+                    CachedPolicy {
+                        policy: Arc::new(policy.clone()),
+                        mtime: std::time::SystemTime::UNIX_EPOCH,
+                        len: 0,
+                        ino: 0,
+                        hash_fnv1a64: Self::fnv1a_64(text.as_bytes()),
+                    },
+                );
                 return Ok(policy);
             }
         }
