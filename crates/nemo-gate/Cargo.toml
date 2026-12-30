@@ -19,6 +19,8 @@ http = "1"
 base64 = "0.23"
 hex = "0.4"
 sha2 = "0.10"
+getrandom = "0.2"
+subtle = "2"
 serde_yml = "0.0.13"
 
 [lib]

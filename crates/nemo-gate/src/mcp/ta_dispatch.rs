@@ -13,6 +13,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
+use subtle::ConstantTimeEq;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
@@ -31,16 +32,17 @@ fn ctok_secret_key() -> &'static [u8; 32] {
             k.copy_from_slice(&h);
             return k;
         }
-        let mut seed = Vec::with_capacity(64);
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            use std::io::Read;
-            let mut buf = [0u8; 32];
-            if f.read_exact(&mut buf).is_ok() {
-                seed.extend_from_slice(&buf);
-            }
+        let mut buf = [0u8; 32];
+        if getrandom::getrandom(&mut buf).is_err() {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos().to_le_bytes())
+                .unwrap_or([0u8; 16]);
+            let pid = std::process::id().to_le_bytes();
+            buf[..16].copy_from_slice(&now);
+            buf[16..20].copy_from_slice(&pid);
         }
-        seed.extend_from_slice(&std::process::id().to_le_bytes());
-        let h = Sha256::digest(&seed);
+        let h = Sha256::digest(buf);
         let mut k = [0u8; 32];
         k.copy_from_slice(&h);
         k
@@ -175,12 +177,12 @@ fn verify_boleta_ctok(provided: Option<&str>, id: &str, monto: u64, rut: &str) -
     };
     let bucket = current_ctok_bucket();
     let cur = compute_boleta_ctok_for_bucket(id, monto, rut, bucket);
-    if tok == cur {
+    if bool::from(tok.as_bytes().ct_eq(cur.as_bytes())) {
         return true;
     }
     if bucket > 0 {
         let prev = compute_boleta_ctok_for_bucket(id, monto, rut, bucket - 1);
-        if tok == prev {
+        if bool::from(tok.as_bytes().ct_eq(prev.as_bytes())) {
             return true;
         }
     }
