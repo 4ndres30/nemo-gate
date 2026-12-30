@@ -87,14 +87,62 @@ pub struct Policy {
 fn compile_globset(patterns: &[String], label: &str) -> Result<GlobSet, GateError> {
     let mut builder = GlobSetBuilder::new();
     for pattern in patterns {
-        let glob = GlobBuilder::new(pattern).build().map_err(|error| {
-            GateError::PolicyDenied(format!("glob {label} invalido '{pattern}': {error}"))
-        })?;
+        let glob = GlobBuilder::new(pattern)
+            .case_insensitive(cfg!(windows))
+            .build()
+            .map_err(|error| {
+                GateError::PolicyDenied(format!("glob {label} invalido '{pattern}': {error}"))
+            })?;
         builder.add(glob);
     }
     builder.build().map_err(|error| {
         GateError::PolicyDenied(format!("no se pudo compilar globs {label}: {error}"))
     })
+}
+
+/// Elimina el prefijo verbatim `\\?\` o `\\?\UNC\` producido por `fs::canonicalize` en Windows.
+pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
+/// Detecta segmentos de ruta peligrosos o reservados en Windows (NTFS ADS, nombres DOS, puntos/espacios finales).
+fn is_windows_unsafe_segment(seg: &str) -> bool {
+    if seg.contains(':') || seg.ends_with('.') || seg.ends_with(' ') {
+        return true;
+    }
+    let stem = seg.split('.').next().unwrap_or("");
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 /// Devuelve true si `name` es una variable de entorno prohibida (case-insensitive):
@@ -342,14 +390,15 @@ impl Policy {
     /// Devuelve true si la ruta relativa apunta a `policy.yaml` tras normalizar separadores y `./`.
     pub fn is_policy_file(raw: &str) -> bool {
         let norm = normalize_rel_path(raw);
-        norm == "policy.yaml"
+        norm.eq_ignore_ascii_case("policy.yaml")
             || Path::new(&norm)
                 .file_name()
-                .is_some_and(|n| n == "policy.yaml")
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("policy.yaml"))
     }
 
     /// Normaliza una ruta relativa (`\` -> `/`, colapsa `.`) y valida contra escapes (`..`, absoluta),
-    /// escritura directa en `policy.yaml`, `.git/**` y `forbidden_paths`.
+    /// escritura directa en `policy.yaml`, `.git/**`, segmentos inseguros Windows y `forbidden_paths`.
     pub fn normalize_and_check_rel_path(&self, raw: &str) -> Result<String, GateError> {
         if raw.is_empty() || raw.contains('\0') {
             return Err(GateError::PolicyDenied("ruta vacia o invalida".into()));
@@ -364,7 +413,13 @@ impl Policy {
         for comp in Path::new(&replaced).components() {
             match comp {
                 Component::Normal(seg) => {
-                    segments.push(seg.to_string_lossy().into_owned());
+                    let s = seg.to_string_lossy().into_owned();
+                    if is_windows_unsafe_segment(&s) {
+                        return Err(GateError::PolicyDenied(format!(
+                            "segmento de ruta inseguro en Windows: {raw}"
+                        )));
+                    }
+                    segments.push(s);
                 }
                 Component::CurDir => {}
                 Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
@@ -387,10 +442,13 @@ impl Policy {
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|name| {
-                (name == ".env" || name.starts_with(".env.")) && self.forbidden.is_match(name)
+                let lower = name.to_ascii_lowercase();
+                (lower == ".env" || lower.starts_with(".env."))
+                    && (self.forbidden.is_match(name) || self.forbidden.is_match(&lower))
             });
-        if norm == ".git"
-            || norm.starts_with(".git/")
+        let norm_lower = norm.to_ascii_lowercase();
+        if norm_lower == ".git"
+            || norm_lower.starts_with(".git/")
             || self.forbidden.is_match(&norm)
             || basename_forbidden
         {
@@ -413,14 +471,14 @@ impl Policy {
             }
         }
 
-        let repo_canonical = repo_root.canonicalize().map_err(|error| {
+        let repo_canonical = strip_verbatim_prefix(&repo_root.canonicalize().map_err(|error| {
             GateError::PolicyDenied(format!("no se pudo canonicalizar repo_root: {error}"))
-        })?;
+        })?);
 
         let joined = repo_root.join(rel_path);
-        let canonical = joined.canonicalize().map_err(|error| {
+        let canonical = strip_verbatim_prefix(&joined.canonicalize().map_err(|error| {
             GateError::PolicyDenied(format!("no se pudo canonicalizar '{rel_path}': {error}"))
-        })?;
+        })?);
 
         if !canonical.starts_with(&repo_canonical) {
             return Err(GateError::PolicyDenied(format!(
@@ -872,6 +930,64 @@ forbidden_paths: []
         assert_eq!(
             policy.allowed_env(&slug),
             vec!["CLOUDFLARE_API_TOKEN".to_string()]
+        );
+    }
+
+    #[test]
+    fn windows_unsafe_paths_and_case_insensitive_policy_blocked() {
+        let text = r#"
+version: 1
+allowed_repos:
+  - name: "4ndres30/nemo-gate"
+auto_merge_limits:
+  max_lines: 10
+  max_files: 2
+  allowed_branch_prefixes: []
+forbidden_paths:
+  - ".env"
+  - ".env.*"
+  - "**/*.env"
+"#;
+        let policy = require_ok(Policy::load_from_text(text));
+        for pol in ["Policy.YAML", "sub/POLICY.yaml", ".\\Policy.Yaml"] {
+            let err = policy.normalize_and_check_rel_path(pol);
+            assert!(err.is_err(), "esperaba rechazo para '{pol}'");
+            if let Err(e) = err {
+                assert_eq!(e.code(), "E_POLICY_DIRECT_WRITE_FORBIDDEN", "ruta '{pol}'");
+            }
+        }
+        for bad in [
+            ".ENV",
+            "sub/.Env.local",
+            ".GIT/config",
+            "foo:ads.txt",
+            "CON",
+            "sub/aux.txt",
+            "COM1.log",
+            ".env.",
+            "archivo ",
+        ] {
+            let err = policy.normalize_and_check_rel_path(bad);
+            assert!(err.is_err(), "esperaba E_POLICY_DENIED para '{bad}'");
+            if let Err(e) = err {
+                assert_eq!(e.code(), "E_POLICY_DENIED", "ruta '{bad}'");
+            }
+        }
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_handles_extended_and_unc() {
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\Proyectos\nemo-gate")),
+            PathBuf::from(r"C:\Proyectos\nemo-gate")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\repo")),
+            PathBuf::from(r"\\server\share\repo")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new("/home/user/repo")),
+            PathBuf::from("/home/user/repo")
         );
     }
 }

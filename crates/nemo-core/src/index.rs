@@ -87,10 +87,16 @@ impl RepoIndex {
                 GateError::PolicyDenied(format!("entrada de directorio invalida: {error}"))
             })?;
             let path = entry.path();
-            if matches!(
-                path.file_name().and_then(|n| n.to_str()),
-                Some(".git" | "node_modules" | "target" | "dist" | ".astro" | "_ref_python" | "Cargo.lock")
-            ) {
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| {
+                    matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        ".git" | "node_modules" | "target" | "dist" | ".astro" | "_ref_python" | "cargo.lock"
+                    )
+                })
+            {
                 continue;
             }
             let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
@@ -115,10 +121,14 @@ impl RepoIndex {
                     path.display()
                 ))
             })?;
-            let relative_str = relative.to_str().ok_or_else(|| {
+            let relative_raw = relative.to_str().ok_or_else(|| {
                 GateError::PolicyDenied(format!("ruta no UTF-8: {}", path.display()))
             })?;
-            if policy.forbidden.is_match(relative_str) {
+            let relative_norm = relative_raw.replace('\\', "/");
+            let relative_str = relative_norm.as_str();
+            if policy.forbidden.is_match(relative_str)
+                || policy.forbidden.is_match(relative_norm.to_ascii_lowercase())
+            {
                 continue;
             }
             let data = std::fs::read(&path).map_err(|error| {

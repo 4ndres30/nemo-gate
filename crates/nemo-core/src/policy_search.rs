@@ -4,11 +4,14 @@
 //! directorios ignorados, anti-symlink y `forbidden_paths`, acelerada con `nex0_kernels`.
 
 use crate::error::GateError;
-use crate::policy::{normalize_rel_path, Policy};
+use crate::policy::{normalize_rel_path, strip_verbatim_prefix, Policy};
 use std::path::Path;
 
 fn is_ignored_dir(name: &str) -> bool {
-    matches!(name, ".git" | "node_modules" | "target" | "dist" | ".astro")
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        ".git" | "node_modules" | "target" | "dist" | ".astro"
+    )
 }
 
 impl Policy {
@@ -19,9 +22,9 @@ impl Policy {
         query: &str,
         max_hits: usize,
     ) -> Result<Vec<(String, u64, String)>, GateError> {
-        let canonical_root = repo_root.canonicalize().map_err(|error| {
+        let canonical_root = strip_verbatim_prefix(&repo_root.canonicalize().map_err(|error| {
             GateError::PolicyDenied(format!("no se pudo canonicalizar repo_root: {error}"))
-        })?;
+        })?);
         let mut hits: Vec<(String, u64, String)> = Vec::new();
         self.search_dir(&canonical_root, &canonical_root, query, max_hits, &mut hits)?;
         Ok(hits)
