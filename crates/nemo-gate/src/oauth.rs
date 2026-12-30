@@ -56,15 +56,15 @@ pub fn now_secs() -> u64 {
 /// cabecera `X-Forwarded-Host`, luego cabecera `Host`. Nunca devuelve vacía;
 /// fallback `"localhost"`.
 fn public_host(x_forwarded_host: Option<&str>, host: Option<&str>) -> String {
-    if let Ok(v) = std::env::var("NEMO_PUBLIC_URL") {
-        if !v.is_empty() {
-            let v = v.trim_end_matches('/');
-            let v = v
-                .strip_prefix("https://")
-                .or_else(|| v.strip_prefix("http://"))
-                .unwrap_or(v);
-            return v.to_string();
-        }
+    if let Ok(v) = std::env::var("NEMO_PUBLIC_URL")
+        && !v.is_empty()
+    {
+        let v = v.trim_end_matches('/');
+        let v = v
+            .strip_prefix("https://")
+            .or_else(|| v.strip_prefix("http://"))
+            .unwrap_or(v);
+        return v.to_string();
     }
     if let Some(h) = x_forwarded_host.filter(|h| !h.is_empty()) {
         return h.trim_end_matches('/').to_string();
@@ -93,10 +93,11 @@ pub fn base_url(x_forwarded_host: Option<&str>, host: Option<&str>) -> String {
 }
 
 pub fn auth_token() -> Result<String, String> {
-    if let Ok(v) = std::env::var("NEMO_GATE_TOKEN") {
-        if !v.is_empty() && v.len() >= 32 {
-            return Ok(v);
-        }
+    if let Ok(v) = std::env::var("NEMO_GATE_TOKEN")
+        && !v.is_empty()
+        && v.len() >= 32
+    {
+        return Ok(v);
     }
     let p = std::path::Path::new(
         &std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()),
@@ -171,13 +172,13 @@ fn validate_client_credentials(stw: &OAuthState, cid: &str, csec: &str) -> bool 
             None => csec.is_empty(),
         };
     }
-    if let Some(st_cid) = static_client_id() {
-        if cid == st_cid {
-            return match static_client_secret() {
-                Some(st_csec) => constant_time_eq(csec.as_bytes(), st_csec.as_bytes()),
-                None => csec.is_empty(),
-            };
-        }
+    if let Some(st_cid) = static_client_id()
+        && cid == st_cid
+    {
+        return match static_client_secret() {
+            Some(st_csec) => constant_time_eq(csec.as_bytes(), st_csec.as_bytes()),
+            None => csec.is_empty(),
+        };
     }
     is_stateless_client_valid(cid, csec)
 }
@@ -277,10 +278,11 @@ fn hex_val(b: u8) -> Option<u8> {
 
 pub fn check_rate_limit(ip: &str, st: &mut OAuthState) -> bool {
     let now = now_secs();
-    if let Some((count, first_ts)) = st.failed_attempts.get(ip) {
-        if *count >= 10 && now - *first_ts < 900 {
-            return false;
-        }
+    if let Some((count, first_ts)) = st.failed_attempts.get(ip)
+        && *count >= 10
+        && now - *first_ts < 900
+    {
+        return false;
     }
     true
 }
@@ -428,45 +430,45 @@ pub fn handle_oauth_route(
             };
             let m = parse_form(body);
             if m.is_empty() {
-                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) {
-                    if let Some(uris) = v.get("redirect_uris").and_then(|u| u.as_array()) {
-                        let cid = format!("nemo_cid_{}_{}", now_secs(), next_id(&mut stw));
-                        let csec = Some(match auth_token() {
-                            Ok(sec) => derive_client_secret(&cid, &sec),
-                            Err(_) => format!("nemo_csec_{}", next_id(&mut stw)),
-                        });
-                        let mut reg_uris = Vec::new();
-                        for u in uris {
-                            if let Some(s) = u.as_str() {
-                                reg_uris.push(s.to_string());
-                            }
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body)
+                    && let Some(uris) = v.get("redirect_uris").and_then(|u| u.as_array())
+                {
+                    let cid = format!("nemo_cid_{}_{}", now_secs(), next_id(&mut stw));
+                    let csec = Some(match auth_token() {
+                        Ok(sec) => derive_client_secret(&cid, &sec),
+                        Err(_) => format!("nemo_csec_{}", next_id(&mut stw)),
+                    });
+                    let mut reg_uris = Vec::new();
+                    for u in uris {
+                        if let Some(s) = u.as_str() {
+                            reg_uris.push(s.to_string());
                         }
-                        let csec_clone = csec.clone();
-                        let reg_uris_clone = reg_uris.clone();
-                        stw.clients.insert(
-                            cid.clone(),
-                            OAuthClient {
-                                client_id: cid.clone(),
-                                client_secret: csec,
-                                redirect_uris: reg_uris,
-                            },
-                        );
-                        let resp = serde_json::json!({
-                            "client_id": cid,
-                            "client_secret": csec_clone,
-                            "redirect_uris": reg_uris_clone,
-                            "token_endpoint_auth_methods_supported": ["client_secret_post","client_secret_basic","none"],
-                            "grant_types_supported": ["authorization_code","refresh_token"],
-                            "response_types_supported": ["code"],
-                            "code_challenge_methods_supported": ["S256"]
-                        });
-                        return Some(OAuthResponse {
-                            status: 201,
-                            content_type: "application/json",
-                            extra_headers: Vec::new(),
-                            body: serde_json::to_vec(&resp).unwrap_or_default(),
-                        });
                     }
+                    let csec_clone = csec.clone();
+                    let reg_uris_clone = reg_uris.clone();
+                    stw.clients.insert(
+                        cid.clone(),
+                        OAuthClient {
+                            client_id: cid.clone(),
+                            client_secret: csec,
+                            redirect_uris: reg_uris,
+                        },
+                    );
+                    let resp = serde_json::json!({
+                        "client_id": cid,
+                        "client_secret": csec_clone,
+                        "redirect_uris": reg_uris_clone,
+                        "token_endpoint_auth_methods_supported": ["client_secret_post","client_secret_basic","none"],
+                        "grant_types_supported": ["authorization_code","refresh_token"],
+                        "response_types_supported": ["code"],
+                        "code_challenge_methods_supported": ["S256"]
+                    });
+                    return Some(OAuthResponse {
+                        status: 201,
+                        content_type: "application/json",
+                        extra_headers: Vec::new(),
+                        body: serde_json::to_vec(&resp).unwrap_or_default(),
+                    });
                 }
                 return Some(OAuthResponse {
                     status: 400,
@@ -730,15 +732,15 @@ pub fn handle_oauth_route(
                                 body: b"{\"error\":\"invalid_grant\"}".to_vec(),
                             });
                         }
-                        if let Some(ch) = &oc.code_challenge {
-                            if !verify_pkce(&code_verifier, ch) {
-                                return Some(OAuthResponse {
-                                    status: 400,
-                                    content_type: "application/json",
-                                    extra_headers: Vec::new(),
-                                    body: b"{\"error\":\"invalid_grant\"}".to_vec(),
-                                });
-                            }
+                        if let Some(ch) = &oc.code_challenge
+                            && !verify_pkce(&code_verifier, ch)
+                        {
+                            return Some(OAuthResponse {
+                                status: 400,
+                                content_type: "application/json",
+                                extra_headers: Vec::new(),
+                                body: b"{\"error\":\"invalid_grant\"}".to_vec(),
+                            });
                         }
                         let secret = match auth_token() {
                             Ok(s) => s,

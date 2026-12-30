@@ -199,13 +199,13 @@ pub async fn run_bounded_with_stdin(
         }
     });
 
-    if let Some(payload) = stdin_payload {
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(payload)
-                .await
-                .map_err(|e| GateError::GitExec(format!("error escribiendo stdin: {e}")))?;
-        }
+    if let Some(payload) = stdin_payload
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        stdin
+            .write_all(payload)
+            .await
+            .map_err(|e| GateError::GitExec(format!("error escribiendo stdin: {e}")))?;
     }
 
     let status = match tokio::time::timeout(timeout, child.wait()).await {

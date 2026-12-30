@@ -230,50 +230,49 @@ pub(super) async fn audit_and_delta_rollback(
         .stderr(Stdio::null())
         .output()
         .await
+        && output.status.success()
     {
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            for line in stdout.lines() {
-                let line = line.trim_end();
-                if line.is_empty() {
-                    continue;
-                }
-                let is_untracked = line.starts_with("??");
-                let mut ruta = line.get(3..).unwrap_or(line).trim();
-                ruta = ruta.split(" -> ").last().unwrap_or(ruta).trim();
-                ruta = ruta.strip_prefix("./").unwrap_or(ruta);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines() {
+            let line = line.trim_end();
+            if line.is_empty() {
+                continue;
+            }
+            let is_untracked = line.starts_with("??");
+            let mut ruta = line.get(3..).unwrap_or(line).trim();
+            ruta = ruta.split(" -> ").last().unwrap_or(ruta).trim();
+            ruta = ruta.strip_prefix("./").unwrap_or(ruta);
 
-                let full_path = Path::new(repo_root).join(ruta);
-                let current_hash = fs::read(&full_path)
-                    .ok()
-                    .map(|c| AppState::fnv1a_64(&c));
-                if let Some(pre_hash) = pre_snapshot.get(ruta) {
-                    if pre_hash == &current_hash {
-                        continue;
-                    }
-                }
+            let full_path = Path::new(repo_root).join(ruta);
+            let current_hash = fs::read(&full_path)
+                .ok()
+                .map(|c| AppState::fnv1a_64(&c));
+            if let Some(pre_hash) = pre_snapshot.get(ruta)
+                && pre_hash == &current_hash
+            {
+                continue;
+            }
 
-                files_touched.push(ruta.to_string());
-                if is_untracked && !pre_snapshot.contains_key(ruta) {
-                    touched_untracked.push(ruta.to_string());
-                }
+            files_touched.push(ruta.to_string());
+            if is_untracked && !pre_snapshot.contains_key(ruta) {
+                touched_untracked.push(ruta.to_string());
+            }
 
-                if policy.forbidden.is_match(ruta) {
-                    touched_forbidden.push(ruta.to_string());
-                    if violation.is_none() {
-                        violation = Some(GateError::GateSecBlock(format!(
-                            "cambio en ruta prohibida: {ruta}"
-                        )));
-                    }
-                } else if !allowed_files.is_empty() {
-                    let permitido = allowed_files
-                        .iter()
-                        .any(|f| f.strip_prefix("./").unwrap_or(f) == ruta);
-                    if !permitido && violation.is_none() {
-                        violation = Some(GateError::GateScopeDeny(format!(
-                            "cambio fuera del alcance permitido: {ruta}"
-                        )));
-                    }
+            if policy.forbidden.is_match(ruta) {
+                touched_forbidden.push(ruta.to_string());
+                if violation.is_none() {
+                    violation = Some(GateError::GateSecBlock(format!(
+                        "cambio en ruta prohibida: {ruta}"
+                    )));
+                }
+            } else if !allowed_files.is_empty() {
+                let permitido = allowed_files
+                    .iter()
+                    .any(|f| f.strip_prefix("./").unwrap_or(f) == ruta);
+                if !permitido && violation.is_none() {
+                    violation = Some(GateError::GateScopeDeny(format!(
+                        "cambio fuera del alcance permitido: {ruta}"
+                    )));
                 }
             }
         }

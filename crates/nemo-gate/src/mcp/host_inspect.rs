@@ -96,11 +96,12 @@ pub(crate) fn parse_proc_net_tcp(content: &str, proto: &'static str) -> Vec<List
 }
 
 fn decode_hex_ip(hex: &str, ipv6: bool) -> String {
-    if !ipv6 && hex.len() == 8 {
-        if let Ok(raw) = u32::from_str_radix(hex, 16) {
-            let b = raw.to_le_bytes();
-            return format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]);
-        }
+    if !ipv6
+        && hex.len() == 8
+        && let Ok(raw) = u32::from_str_radix(hex, 16)
+    {
+        let b = raw.to_le_bytes();
+        return format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]);
     }
     if ipv6 && hex.len() == 32 {
         if hex == "00000000000000000000000000000000" {
@@ -197,12 +198,11 @@ fn collect_uds_sockets() -> Vec<String> {
     }
     if let Ok(unix_tbl) = fs::read_to_string("/proc/net/unix") {
         for line in unix_tbl.lines().skip(1) {
-            if let Some(path) = line.split_whitespace().nth(7) {
-                if (path.starts_with(&run_dir) || path.starts_with("/tmp/nemo-"))
-                    && !out.iter().any(|x| x == path)
-                {
-                    out.push(path.to_string());
-                }
+            if let Some(path) = line.split_whitespace().nth(7)
+                && (path.starts_with(&run_dir) || path.starts_with("/tmp/nemo-"))
+                && !out.iter().any(|x| x == path)
+            {
+                out.push(path.to_string());
             }
         }
     }

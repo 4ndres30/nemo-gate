@@ -261,12 +261,13 @@ pub(crate) fn apply_policy_manage_on_path(
         ));
     }
 
-    if let Some(ref exp) = p.expected_hash {
-        if !exp.is_empty() && exp != &current_hash {
-            return Err(GateError::StateCas(format!(
-                "CAS mismatch en policy.yaml: esperado='{exp}', actual='{current_hash}'"
-            )));
-        }
+    if let Some(ref exp) = p.expected_hash
+        && !exp.is_empty()
+        && exp != &current_hash
+    {
+        return Err(GateError::StateCas(format!(
+            "CAS mismatch en policy.yaml: esperado='{exp}', actual='{current_hash}'"
+        )));
     }
 
     if matches!(p.action, PolicyManageAction::RollbackBackup) {

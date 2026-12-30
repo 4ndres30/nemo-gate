@@ -69,12 +69,13 @@ pub(super) fn extract_patch_paths(patch: &str) -> Result<Vec<String>, GateError>
             .strip_prefix("+++ b/")
             .or_else(|| line.strip_prefix("--- a/"))
             .map(str::trim);
-        if let Some(p) = candidate {
-            if p != "/dev/null" && !p.is_empty() {
-                let norm = validate_rel_path(p)?;
-                if !paths.contains(&norm) {
-                    paths.push(norm);
-                }
+        if let Some(p) = candidate
+            && p != "/dev/null"
+            && !p.is_empty()
+        {
+            let norm = validate_rel_path(p)?;
+            if !paths.contains(&norm) {
+                paths.push(norm);
             }
         }
     }

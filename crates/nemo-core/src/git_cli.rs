@@ -240,15 +240,15 @@ pub fn resolve_diff_stat(repo_path: &Path, branch: &str, has_head: bool) -> Stri
     if let Some(output) = try_cmd(&["diff", "--numstat", "@{u}"]) {
         return output;
     }
-    if !branch.is_empty() {
-        if let Some(output) = try_cmd(&["diff", "--numstat", &format!("origin/{branch}")]) {
-            return output;
-        }
+    if !branch.is_empty()
+        && let Some(output) = try_cmd(&["diff", "--numstat", &format!("origin/{branch}")])
+    {
+        return output;
     }
-    if has_head {
-        if let Some(output) = try_cmd(&["diff", "--numstat", "HEAD"]) {
-            return output;
-        }
+    if has_head
+        && let Some(output) = try_cmd(&["diff", "--numstat", "HEAD"])
+    {
+        return output;
     }
     let cached = run_git(repo_path, &["diff", "--cached", "--numstat"]).unwrap_or_default();
     let unstaged = run_git(repo_path, &["diff", "--numstat"]).unwrap_or_default();
@@ -485,10 +485,10 @@ u M? . 000000 000000 000000 000000 000000 000000 000000 conflicted.txt\r\n\
         let bare = tmp.join(format!("nemo-bare-{}", std::process::id()));
         require_ok(std::fs::create_dir_all(&bare));
         require_ok(run_git(&bare, &["init", "--bare", "--quiet"]));
-        require_ok(run_git(
-            &repo,
-            &["remote", "add", "origin", &bare.display().to_string()],
-        ));
+        let bare_clean = crate::policy::strip_verbatim_prefix(&bare)
+            .to_string_lossy()
+            .replace('\\', "/");
+        require_ok(run_git(&repo, &["remote", "add", "origin", &bare_clean]));
         require_ok(run_git(&repo, &["push", "--quiet", "-u", "origin", &branch]));
         require_ok(std::fs::write(repo.join("extra.txt"), "extra\n"));
         require_ok(run_git(&repo, &["add", "extra.txt"]));

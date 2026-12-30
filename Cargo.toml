@@ -1,11 +1,15 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
     "crates/nemo-core",
     "crates/nemo-gate",
     "crates/nex0-kernels",
     "crates/nemo-compute",
+    "crates/xtask",
 ]
+
+[workspace.package]
+edition = "2024"
 
 [profile.release]
 opt-level = 3

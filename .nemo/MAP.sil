@@ -66,6 +66,9 @@ crates/nemo-gate/src/mcp/ta_dispatch.rs | puente MCP hacia ta-silicio (:8787 hea
 crates/nemo-gate/src/mcp/wa_dispatch.rs | puente MCP loopback hacia wa-silicio (health, chats, historial, envio, programacion y redaccion) | wa_dispatch_tool_schema, handle_wa_dispatch
 crates/nemo-gate/src/mcp/tests.rs | bateria hermetica de tests unitarios e integrados de handlers MCP y presupuesto 38 tools <=15KiB | ensure_workspace_cwd, es_bearer_scheme
 
+# domain: xtask (corredor multiplataforma Windows/Linux de gates sin Bash)
+crates/xtask/src/main.rs | corredor Rust multiplataforma de gates (check-map, gate-fast, gate-full, build-release) sin Bash ni Python | main, check_map_coverage, run_gate_fast, run_gate_full, run_build_release
+
 @edges
 nemo-gate/main -> nemo-gate/http, nemo-gate/mcp/mod, nemo-gate/github
 nemo-gate/http -> nemo-gate/mcp/mod, nemo-gate/http_oauth, nemo-gate/oauth, nemo-core/redact

@@ -60,23 +60,23 @@ impl AppState {
         let auto_merge = policy.auto_merge_enabled(&slug);
         let mut branch: Option<String> = None;
         let mut clean = false;
-        if allowed {
-            if let Some(repo_root) = policy.local_path(&slug) {
-                let root_path = Path::new(repo_root);
-                if root_path.is_dir() {
-                    match git_cli::local_sync_state(root_path) {
-                        Ok(state) => {
-                            branch = if state.branch.is_empty() {
-                                None
-                            } else {
-                                Some(state.branch)
-                            };
-                            clean = state.dirty_files.is_empty();
-                        }
-                        Err(_) => {
-                            branch = None;
-                            clean = false;
-                        }
+        if allowed
+            && let Some(repo_root) = policy.local_path(&slug)
+        {
+            let root_path = Path::new(repo_root);
+            if root_path.is_dir() {
+                match git_cli::local_sync_state(root_path) {
+                    Ok(state) => {
+                        branch = if state.branch.is_empty() {
+                            None
+                        } else {
+                            Some(state.branch)
+                        };
+                        clean = state.dirty_files.is_empty();
+                    }
+                    Err(_) => {
+                        branch = None;
+                        clean = false;
                     }
                 }
             }
@@ -255,60 +255,60 @@ impl AppState {
         }
         if let Some(repo_root) = policy.local_path(&slug) {
             let root_path = Path::new(repo_root);
-            if root_path.is_dir() {
-                if let Ok(state) = git_cli::local_sync_state(root_path) {
-                    let head_sha = if !state.local_head_sha.is_empty() {
-                        match Sha40::new(&state.local_head_sha) {
-                            Ok(sha) => sha,
-                            Err(_) => Sha40::new("0".repeat(40)).map_err(|_| {
-                                GateError::PolicyDenied("sha de fallback invalido".to_string())
-                            })?,
-                        }
-                    } else {
-                        Sha40::new("0".repeat(40)).map_err(|_| {
+            if root_path.is_dir()
+                && let Ok(state) = git_cli::local_sync_state(root_path)
+            {
+                let head_sha = if !state.local_head_sha.is_empty() {
+                    match Sha40::new(&state.local_head_sha) {
+                        Ok(sha) => sha,
+                        Err(_) => Sha40::new("0".repeat(40)).map_err(|_| {
                             GateError::PolicyDenied("sha de fallback invalido".to_string())
-                        })?
-                    };
-                    let mut changed_files_set: BTreeSet<String> = BTreeSet::new();
-                    for dirty in &state.dirty_files {
-                        changed_files_set.insert(dirty.clone());
+                        })?,
                     }
-                    let mut total_lines: u64 = 0;
-                    for entry in git_cli::parse_numstat(&state.diff_stat) {
-                        changed_files_set.insert(entry.path.clone());
-                        if !entry.is_binary {
-                            total_lines =
-                                total_lines.saturating_add(entry.additions.unwrap_or(0));
-                            total_lines =
-                                total_lines.saturating_add(entry.deletions.unwrap_or(0));
-                        }
-                    }
-                    let dirty_output =
-                        git_cli::git_status_porcelain(root_path).unwrap_or_default();
-                    let (_all_dirty, untracked) = git_cli::parse_porcelain_v2_paths(&dirty_output);
-                    for rel_path in &untracked {
-                        changed_files_set.insert(rel_path.clone());
-                        total_lines = total_lines.saturating_add(
-                            git_cli::count_untracked_text_lines(root_path, rel_path),
-                        );
-                    }
-                    let changed_files: Vec<String> = changed_files_set.into_iter().collect();
-                    let human_gate_required = policy.human_gate_required(&slug, &changed_files);
-                    let domain_mix_violation = policy.check_domains(&slug, &changed_files).is_err();
-                    let snapshot = AuditSnapshot {
-                        repo: slug,
-                        head_sha,
-                        pr_number: None,
-                        gate_mask: mask,
-                        verdict: None,
-                        changed_files,
-                        total_lines,
-                        human_gate_required,
-                        domain_mix_violation,
-                    };
-                    let value = to_value(&snapshot)?;
-                    return to_value(AuditSnapshotResult { snapshot: value });
+                } else {
+                    Sha40::new("0".repeat(40)).map_err(|_| {
+                        GateError::PolicyDenied("sha de fallback invalido".to_string())
+                    })?
+                };
+                let mut changed_files_set: BTreeSet<String> = BTreeSet::new();
+                for dirty in &state.dirty_files {
+                    changed_files_set.insert(dirty.clone());
                 }
+                let mut total_lines: u64 = 0;
+                for entry in git_cli::parse_numstat(&state.diff_stat) {
+                    changed_files_set.insert(entry.path.clone());
+                    if !entry.is_binary {
+                        total_lines =
+                            total_lines.saturating_add(entry.additions.unwrap_or(0));
+                        total_lines =
+                            total_lines.saturating_add(entry.deletions.unwrap_or(0));
+                    }
+                }
+                let dirty_output =
+                    git_cli::git_status_porcelain(root_path).unwrap_or_default();
+                let (_all_dirty, untracked) = git_cli::parse_porcelain_v2_paths(&dirty_output);
+                for rel_path in &untracked {
+                    changed_files_set.insert(rel_path.clone());
+                    total_lines = total_lines.saturating_add(
+                        git_cli::count_untracked_text_lines(root_path, rel_path),
+                    );
+                }
+                let changed_files: Vec<String> = changed_files_set.into_iter().collect();
+                let human_gate_required = policy.human_gate_required(&slug, &changed_files);
+                let domain_mix_violation = policy.check_domains(&slug, &changed_files).is_err();
+                let snapshot = AuditSnapshot {
+                    repo: slug,
+                    head_sha,
+                    pr_number: None,
+                    gate_mask: mask,
+                    verdict: None,
+                    changed_files,
+                    total_lines,
+                    human_gate_required,
+                    domain_mix_violation,
+                };
+                let value = to_value(&snapshot)?;
+                return to_value(AuditSnapshotResult { snapshot: value });
             }
         }
         let head_sha = Sha40::new("0".repeat(40))
@@ -368,10 +368,12 @@ impl AppState {
         for line in diff.lines() {
             if let Some(path) = line.strip_prefix("+++ b/") {
                 current_file = Some(path.to_string());
-            } else if line.starts_with('+') && !line.starts_with("+++") && line.contains(symbol) {
-                if let Some(file) = &current_file {
-                    found_files.push(file.clone());
-                }
+            } else if line.starts_with('+')
+                && !line.starts_with("+++")
+                && line.contains(symbol)
+                && let Some(file) = &current_file
+            {
+                found_files.push(file.clone());
             }
         }
     }
@@ -394,24 +396,24 @@ impl AppState {
                 slug.as_str()
             )));
         }
-        if let Some(expected_sha) = &p.expected_head_sha {
-            if !expected_sha.is_empty() {
-                let expected = Sha40::new(expected_sha).map_err(|error| {
-                    GateError::ShaMismatch(format!("expected_head_sha invalido: {error}"))
-                })?;
-                let github = self.github.lock().await;
-                let client = github
-                    .as_ref()
-                    .ok_or_else(|| GateError::GithubApi("cliente GitHub no disponible".to_string()))?;
-                let pr_info = client.inspect_pr(&slug, pr).await?;
-                drop(github);
-                if pr_info.head_sha != expected {
-                    return Err(GateError::ShaMismatch(format!(
-                        "expected_head_sha {} no coincide con head del PR {}",
-                        expected.as_str(),
-                        pr_info.head_sha.as_str()
-                    )));
-                }
+        if let Some(expected_sha) = &p.expected_head_sha
+            && !expected_sha.is_empty()
+        {
+            let expected = Sha40::new(expected_sha).map_err(|error| {
+                GateError::ShaMismatch(format!("expected_head_sha invalido: {error}"))
+            })?;
+            let github = self.github.lock().await;
+            let client = github
+                .as_ref()
+                .ok_or_else(|| GateError::GithubApi("cliente GitHub no disponible".to_string()))?;
+            let pr_info = client.inspect_pr(&slug, pr).await?;
+            drop(github);
+            if pr_info.head_sha != expected {
+                return Err(GateError::ShaMismatch(format!(
+                    "expected_head_sha {} no coincide con head del PR {}",
+                    expected.as_str(),
+                    pr_info.head_sha.as_str()
+                )));
             }
         }
         let github = self.github.lock().await;

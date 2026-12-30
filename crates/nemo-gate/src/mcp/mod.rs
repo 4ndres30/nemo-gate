@@ -418,10 +418,12 @@ impl AppState {
         let mtime = metadata.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
         let len = metadata.len();
         let ino = metadata_inode(&metadata);
-        if let Some((policy, cached_mtime, cached_len, cached_ino, _)) = &lkg {
-            if *cached_mtime == mtime && *cached_len == len && *cached_ino == ino {
-                return Ok((**policy).clone());
-            }
+        if let Some((policy, cached_mtime, cached_len, cached_ino, _)) = &lkg
+            && *cached_mtime == mtime
+            && *cached_len == len
+            && *cached_ino == ino
+        {
+            return Ok((**policy).clone());
         }
         let raw_text = match std::fs::read_to_string(path) {
             Ok(t) => t,
@@ -435,20 +437,20 @@ impl AppState {
             }
         };
         let hash_fnv1a64 = Self::fnv1a_64(raw_text.as_bytes());
-        if let Some((policy, _, _, _, cached_hash)) = &lkg {
-            if *cached_hash == hash_fnv1a64 {
-                self.policy_cache.insert(
-                    cache_key,
-                    CachedPolicy {
-                        policy: Arc::clone(policy),
-                        mtime,
-                        len,
-                        ino,
-                        hash_fnv1a64,
-                    },
-                );
-                return Ok((**policy).clone());
-            }
+        if let Some((policy, _, _, _, cached_hash)) = &lkg
+            && *cached_hash == hash_fnv1a64
+        {
+            self.policy_cache.insert(
+                cache_key,
+                CachedPolicy {
+                    policy: Arc::clone(policy),
+                    mtime,
+                    len,
+                    ino,
+                    hash_fnv1a64,
+                },
+            );
+            return Ok((**policy).clone());
         }
         match Policy::load_from_text(&raw_text) {
             Ok(policy) => {
@@ -476,21 +478,21 @@ impl AppState {
 
     fn load_policy_backup(&self, path: &Path, cache_key: &str, orig_err: GateError) -> Result<Policy, GateError> {
         let bak = path.with_file_name(".policy.yaml.bak");
-        if let Ok(text) = std::fs::read_to_string(&bak) {
-            if let Ok(policy) = Policy::load_from_text(&text) {
-                eprintln!("[policy] usando respaldo {} tras fallo ({orig_err})", bak.display());
-                self.policy_cache.insert(
-                    cache_key.to_string(),
-                    CachedPolicy {
-                        policy: Arc::new(policy.clone()),
-                        mtime: std::time::SystemTime::UNIX_EPOCH,
-                        len: 0,
-                        ino: 0,
-                        hash_fnv1a64: Self::fnv1a_64(text.as_bytes()),
-                    },
-                );
-                return Ok(policy);
-            }
+        if let Ok(text) = std::fs::read_to_string(&bak)
+            && let Ok(policy) = Policy::load_from_text(&text)
+        {
+            eprintln!("[policy] usando respaldo {} tras fallo ({orig_err})", bak.display());
+            self.policy_cache.insert(
+                cache_key.to_string(),
+                CachedPolicy {
+                    policy: Arc::new(policy.clone()),
+                    mtime: std::time::SystemTime::UNIX_EPOCH,
+                    len: 0,
+                    ino: 0,
+                    hash_fnv1a64: Self::fnv1a_64(text.as_bytes()),
+                },
+            );
+            return Ok(policy);
         }
         Err(orig_err)
     }
@@ -503,10 +505,10 @@ impl AppState {
         root_path: &Path,
         policy: &Policy,
     ) -> Result<Arc<RepoIndex>, GateError> {
-        if let Some(entry) = self.index_cache.get(slug) {
-            if entry.built_at.elapsed().as_secs() < INDEX_CACHE_TTL_SECS {
-                return Ok(Arc::clone(&entry.index));
-            }
+        if let Some(entry) = self.index_cache.get(slug)
+            && entry.built_at.elapsed().as_secs() < INDEX_CACHE_TTL_SECS
+        {
+            return Ok(Arc::clone(&entry.index));
         }
         let index = Arc::new(RepoIndex::build(root_path, policy)?);
         self.index_cache.insert(

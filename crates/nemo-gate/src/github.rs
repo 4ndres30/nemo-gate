@@ -75,10 +75,10 @@ fn github_token() -> Result<String, GateError> {
 }
 
 fn load_token_from_env_or_gh() -> Result<String, GateError> {
-    if let Ok(token) = env::var("GITHUB_TOKEN") {
-        if !token.is_empty() {
-            return Ok(token);
-        }
+    if let Ok(token) = env::var("GITHUB_TOKEN")
+        && !token.is_empty()
+    {
+        return Ok(token);
     }
     let output = Command::new("gh")
         .arg("auth")
@@ -786,25 +786,25 @@ fn glob_match(pattern: &str, path: &str) -> bool {
         if suffix == ".*" {
             return true;
         }
-        if let Some(rest) = path.strip_prefix(".env") {
-            if suffix == ".*" && !rest.is_empty() {
-                return true;
-            }
+        if let Some(rest) = path.strip_prefix(".env")
+            && suffix == ".*"
+            && !rest.is_empty()
+        {
+            return true;
         }
     }
     // `**/*.pem` / `**/*.key`
-    if let Some(ext) = pattern.strip_prefix("**/") {
-        if let Some(star_rest) = ext.strip_prefix("*.") {
-            if path.ends_with(&format!(".{star_rest}")) {
-                return true;
-            }
-        }
+    if let Some(ext) = pattern.strip_prefix("**/")
+        && let Some(star_rest) = ext.strip_prefix("*.")
+        && path.ends_with(&format!(".{star_rest}"))
+    {
+        return true;
     }
     // `.github/workflows/**`
-    if let Some(prefix) = pattern.strip_suffix("/**") {
-        if path.starts_with(prefix) {
-            return true;
-        }
+    if let Some(prefix) = pattern.strip_suffix("/**")
+        && path.starts_with(prefix)
+    {
+        return true;
     }
     false
 }

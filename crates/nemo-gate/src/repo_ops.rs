@@ -224,14 +224,14 @@ pub async fn file_write(state: &AppState, params: Value) -> Result<Value, GateEr
 
     let hash_fnv1a64 = write_atomic_nofollow(root_path, &norm_path, &payload)?;
     let mut committed = false;
-    if let Some(msg) = &p.commit_message {
-        if !msg.is_empty() {
-            let out = run_git(root_path, &["add", "--", &norm_path])?;
-            check_ok(&out, "git add")?;
-            let out = run_git(root_path, &["commit", "-m", msg, "--", &norm_path])?;
-            check_ok(&out, "git commit")?;
-            committed = true;
-        }
+    if let Some(msg) = &p.commit_message
+        && !msg.is_empty()
+    {
+        let out = run_git(root_path, &["add", "--", &norm_path])?;
+        check_ok(&out, "git add")?;
+        let out = run_git(root_path, &["commit", "-m", msg, "--", &norm_path])?;
+        check_ok(&out, "git commit")?;
+        committed = true;
     }
     state.index_cache.remove(slug.as_str());
     serde_json::to_value(&FileWriteResult {

@@ -56,8 +56,12 @@ unsafe fn count_newlines_avx2(buf: &[u8]) -> usize {
 
     while i + CHUNK <= buf.len() {
         // SAFETY: `i + CHUNK <= buf.len()`, ambos loads de 32B están dentro de límites.
-        let lo = std::arch::x86_64::_mm256_loadu_si256(buf.as_ptr().add(i) as *const _);
-        let hi = std::arch::x86_64::_mm256_loadu_si256(buf.as_ptr().add(i + 32) as *const _);
+        let (lo, hi) = unsafe {
+            (
+                std::arch::x86_64::_mm256_loadu_si256(buf.as_ptr().add(i) as *const _),
+                std::arch::x86_64::_mm256_loadu_si256(buf.as_ptr().add(i + 32) as *const _),
+            )
+        };
         let cmp_lo = std::arch::x86_64::_mm256_cmpeq_epi8(
             lo,
             std::arch::x86_64::_mm256_set1_epi8(newline as i8),
@@ -137,14 +141,18 @@ unsafe fn find_substring_all_avx2(
 
     while i + CHUNK + nlen - 1 <= haystack.len() && hits.len() < max_hits {
         // SAFETY: `i + CHUNK + nlen - 1 <= haystack.len()` cubre los 4 loads de 32B.
-        let lo = std::arch::x86_64::_mm256_loadu_si256(haystack.as_ptr().add(i) as *const _);
-        let hi = std::arch::x86_64::_mm256_loadu_si256(haystack.as_ptr().add(i + 32) as *const _);
-        let last_lo = std::arch::x86_64::_mm256_loadu_si256(
-            haystack.as_ptr().add(i + nlen - 1) as *const _,
-        );
-        let last_hi = std::arch::x86_64::_mm256_loadu_si256(
-            haystack.as_ptr().add(i + 32 + nlen - 1) as *const _,
-        );
+        let (lo, hi, last_lo, last_hi) = unsafe {
+            (
+                std::arch::x86_64::_mm256_loadu_si256(haystack.as_ptr().add(i) as *const _),
+                std::arch::x86_64::_mm256_loadu_si256(haystack.as_ptr().add(i + 32) as *const _),
+                std::arch::x86_64::_mm256_loadu_si256(
+                    haystack.as_ptr().add(i + nlen - 1) as *const _,
+                ),
+                std::arch::x86_64::_mm256_loadu_si256(
+                    haystack.as_ptr().add(i + 32 + nlen - 1) as *const _,
+                ),
+            )
+        };
         let cmp_first_lo = std::arch::x86_64::_mm256_cmpeq_epi8(lo, first_vec);
         let cmp_last_lo = std::arch::x86_64::_mm256_cmpeq_epi8(last_lo, last_vec);
         let cmp_first_hi = std::arch::x86_64::_mm256_cmpeq_epi8(hi, first_vec);
@@ -241,17 +249,24 @@ unsafe fn dot_product_f64_avx2_fma(a: &[f64], b: &[f64]) -> f64 {
     let mut i = 0usize;
     while i + 8 <= n {
         // SAFETY: `i + 8 <= n` garantiza 8 f64 válidos en `a` y `b`.
-        let va0 = _mm256_loadu_pd(a.as_ptr().add(i));
-        let vb0 = _mm256_loadu_pd(b.as_ptr().add(i));
-        let va1 = _mm256_loadu_pd(a.as_ptr().add(i + 4));
-        let vb1 = _mm256_loadu_pd(b.as_ptr().add(i + 4));
+        let (va0, vb0, va1, vb1) = unsafe {
+            (
+                _mm256_loadu_pd(a.as_ptr().add(i)),
+                _mm256_loadu_pd(b.as_ptr().add(i)),
+                _mm256_loadu_pd(a.as_ptr().add(i + 4)),
+                _mm256_loadu_pd(b.as_ptr().add(i + 4)),
+            )
+        };
         acc0 = _mm256_fmadd_pd(va0, vb0, acc0);
         acc1 = _mm256_fmadd_pd(va1, vb1, acc1);
         i += 8;
     }
     let acc = _mm256_add_pd(acc0, acc1);
     let mut lanes = [0.0f64; 4];
-    _mm256_storeu_pd(lanes.as_mut_ptr(), acc);
+    // SAFETY: `lanes` tiene exactamente 4 elementos `f64` (256 bits).
+    unsafe {
+        _mm256_storeu_pd(lanes.as_mut_ptr(), acc);
+    }
     let mut sum = lanes[0] + lanes[1] + lanes[2] + lanes[3];
     while i < n {
         sum += a[i] * b[i];

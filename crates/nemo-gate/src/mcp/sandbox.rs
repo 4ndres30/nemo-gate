@@ -19,7 +19,7 @@ use tokio::sync::oneshot;
 pub(super) const SIGTERM: i32 = 15;
 pub(super) const SIGKILL: i32 = 9;
 
-extern "C" {
+unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
 }
 
@@ -151,10 +151,10 @@ where
         }
     }
     for key in extra_allowed {
-        if !nemo_core::policy::is_forbidden_env_var(key) {
-            if let Some(val) = lookup(key) {
-                out.push((key.clone(), val));
-            }
+        if !nemo_core::policy::is_forbidden_env_var(key)
+            && let Some(val) = lookup(key)
+        {
+            out.push((key.clone(), val));
         }
     }
     if let Some(home) = override_home {

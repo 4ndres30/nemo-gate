@@ -93,13 +93,13 @@ fn redact_postgres_uris(input: &str) -> String {
                 .position(|b| b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'>'))
                 .unwrap_or(after.len());
             let authority = &after[..end];
-            if let Some(at) = authority.find('@') {
-                if authority[..at].contains(':') {
-                    out.push_str(&rem[..scheme_len]);
-                    out.push_str("[REDACTED:pg_cred]@");
-                    i += scheme_len + at + 1;
-                    continue;
-                }
+            if let Some(at) = authority.find('@')
+                && authority[..at].contains(':')
+            {
+                out.push_str(&rem[..scheme_len]);
+                out.push_str("[REDACTED:pg_cred]@");
+                i += scheme_len + at + 1;
+                continue;
             }
         }
         if let Some(ch) = rem.chars().next() {

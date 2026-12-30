@@ -27,13 +27,13 @@ pub(crate) fn reject_symlink_ancestors(repo_root: &Path, rel_path: &str) -> Resu
         match comp {
             Component::Normal(seg) => {
                 cur.push(seg);
-                if let Ok(meta) = fs::symlink_metadata(&cur) {
-                    if meta.file_type().is_symlink() {
-                        return Err(GateError::PolicyDenied(format!(
-                            "symlink prohibido en ruta: {}",
-                            cur.display()
-                        )));
-                    }
+                if let Ok(meta) = fs::symlink_metadata(&cur)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(GateError::PolicyDenied(format!(
+                        "symlink prohibido en ruta: {}",
+                        cur.display()
+                    )));
                 }
             }
             Component::CurDir => {}
@@ -259,12 +259,13 @@ pub async fn handle_file_edit(state: &AppState, params: Value) -> Result<Value, 
     let cur_bytes = read_file_nofollow(&src_full, 6 * 1024 * 1024)?;
     let cur_hash = format!("{:016x}", AppState::fnv1a_64(&cur_bytes));
 
-    if let Some(ref exp) = p.expected_hash {
-        if !exp.is_empty() && exp != &cur_hash {
-            return Err(GateError::StateCas(format!(
-                "CAS mismatch en {norm_path}: esperado='{exp}', actual='{cur_hash}'"
-            )));
-        }
+    if let Some(ref exp) = p.expected_hash
+        && !exp.is_empty()
+        && exp != &cur_hash
+    {
+        return Err(GateError::StateCas(format!(
+            "CAS mismatch en {norm_path}: esperado='{exp}', actual='{cur_hash}'"
+        )));
     }
 
     let res = match p.action {

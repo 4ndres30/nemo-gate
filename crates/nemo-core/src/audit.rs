@@ -154,13 +154,13 @@ impl AuditLogger {
                     "primer evento WAL (seq=1) debe tener prev_hash=GENESIS".into(),
                 ));
             }
-            if let Some(ref exp_p) = expected_prev {
-                if &ev.prev_hash != exp_p {
-                    return Err(GateError::PolicyDenied(format!(
-                        "cadena SHA-256 rota en linea {}: prev_hash mismatch",
-                        idx + 1
-                    )));
-                }
+            if let Some(ref exp_p) = expected_prev
+                && &ev.prev_hash != exp_p
+            {
+                return Err(GateError::PolicyDenied(format!(
+                    "cadena SHA-256 rota en linea {}: prev_hash mismatch",
+                    idx + 1
+                )));
             }
             let claimed_hash = std::mem::take(&mut ev.entry_hash);
             let body = serde_json::to_string(&ev)
@@ -235,13 +235,13 @@ impl AuditLogger {
     }
 
     fn reject_symlink(&self, path: &Path) -> Result<(), GateError> {
-        if let Ok(meta) = fs::symlink_metadata(path) {
-            if meta.file_type().is_symlink() {
-                return Err(GateError::PolicyDenied(format!(
-                    "audit.jsonl no puede ser symlink: {}",
-                    path.display()
-                )));
-            }
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(GateError::PolicyDenied(format!(
+                "audit.jsonl no puede ser symlink: {}",
+                path.display()
+            )));
         }
         Ok(())
     }

@@ -52,11 +52,11 @@ struct ActiveJobGuard {
 
 impl Drop for ActiveJobGuard {
     fn drop(&mut self) {
-        if let Some(current) = self.active_map.get(&self.slug_key) {
-            if current.value() == &self.job_id {
-                drop(current);
-                self.active_map.remove(&self.slug_key);
-            }
+        if let Some(current) = self.active_map.get(&self.slug_key)
+            && current.value() == &self.job_id
+        {
+            drop(current);
+            self.active_map.remove(&self.slug_key);
         }
         self.children_map.remove(&self.job_id);
         self.index_cache.remove(&self.slug_key);

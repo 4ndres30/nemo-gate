@@ -265,14 +265,14 @@ impl Policy {
                             ws.display()
                         )));
                     }
-                    if let (Ok(c_ws), Ok(c_lp)) = (ws.canonicalize(), norm.canonicalize()) {
-                        if !c_lp.starts_with(&c_ws) {
-                            return Err(GateError::PolicyDenied(format!(
-                                "local_path canonico '{}' fuera de workspace_root '{}'",
-                                c_lp.display(),
-                                c_ws.display()
-                            )));
-                        }
+                    if let (Ok(c_ws), Ok(c_lp)) = (ws.canonicalize(), norm.canonicalize())
+                        && !c_lp.starts_with(&c_ws)
+                    {
+                        return Err(GateError::PolicyDenied(format!(
+                            "local_path canonico '{}' fuera de workspace_root '{}'",
+                            c_lp.display(),
+                            c_ws.display()
+                        )));
                     }
                 }
                 for (prev_name, prev_path) in &seen_paths {
