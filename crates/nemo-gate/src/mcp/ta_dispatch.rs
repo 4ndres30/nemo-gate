@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
+#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 
 const DEFAULT_TA_URL: &str = "http://127.0.0.1:8787";
@@ -264,6 +266,7 @@ fn resolve_fin_socket() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(DEFAULT_TA_FIN_SOCKET))
 }
 
+#[cfg(unix)]
 async fn send_fin_uds_line(sock: &Path, line: &str) -> Result<String, GateError> {
     let io_fut = async {
         let mut stream = UnixStream::connect(sock).await.map_err(|e| {
@@ -300,6 +303,14 @@ async fn send_fin_uds_line(sock: &Path, line: &str) -> Result<String, GateError>
     tokio::time::timeout(Duration::from_secs(IO_TIMEOUT_SECS), io_fut)
         .await
         .map_err(|_| GateError::GithubApi("timeout comunicando con ta-fin.sock".into()))?
+}
+
+#[cfg(not(unix))]
+async fn send_fin_uds_line(sock: &Path, _line: &str) -> Result<String, GateError> {
+    Err(GateError::GithubApi(format!(
+        "[E_DAEMON_UNREACHABLE] ta-fin.sock UDS no soportado en esta plataforma ({})",
+        sock.display()
+    )))
 }
 
 fn audit_ta_op(action: &str, layer: u8, scope: &str, decision: &str) {

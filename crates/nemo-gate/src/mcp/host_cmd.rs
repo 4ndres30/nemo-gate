@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -259,6 +260,7 @@ fn validate_elf_and_install_atomic(
         if let Ok(prev_bytes) = fs::read(&dst) {
             let prev_tmp = dst_dir.join(format!(".{bin_name}.prev.tmp.{}", std::process::id()));
             if fs::write(&prev_tmp, &prev_bytes).is_ok() {
+                #[cfg(unix)]
                 let _ = fs::set_permissions(&prev_tmp, fs::Permissions::from_mode(0o755));
                 let _ = fs::rename(&prev_tmp, &prev_path);
                 Some(prev_path.to_string_lossy().into_owned())
@@ -285,6 +287,8 @@ fn validate_elf_and_install_atomic(
             let _ = fs::remove_file(&tmp);
             GateError::GitExec(format!("error escribiendo temporal: {e}"))
         })?;
+    drop(f);
+    #[cfg(unix)]
     fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         GateError::GitExec(format!("error permisos 0755: {e}"))

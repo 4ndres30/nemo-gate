@@ -7,3 +7,16 @@
 
 pub mod env_safe;
 pub mod fs_safe;
+
+/// Termina un proceso por PID en Windows (Win32 `TerminateProcess`); no-op en Unix.
+pub fn terminate_pid(pid: u32) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        nemo_platform_win::terminate_pid(pid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        Ok(())
+    }
+}

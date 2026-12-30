@@ -542,6 +542,7 @@ async fn gates_yaml_parser_lee_comandos_argv() -> Result<(), GateError> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn opencode_job_cancel_libera_lock_y_marca_cancelado() -> Result<(), GateError> {
     let state = AppState::new(None)?;

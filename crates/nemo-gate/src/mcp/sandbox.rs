@@ -19,17 +19,40 @@ use tokio::sync::oneshot;
 pub(super) const SIGTERM: i32 = 15;
 pub(super) const SIGKILL: i32 = 9;
 
+#[cfg(unix)]
 unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
 }
 
-/// Envia una senal POSIX al grupo de procesos `-pgid` cuando `pgid > 0`.
+/// Aisla el proceso hijo en su propio grupo de procesos en Unix (`process_group(0)`).
+pub(super) fn configure_process_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = cmd;
+    }
+}
+
+/// Envia una senal POSIX al grupo de procesos `-pgid` en Unix o termina el PID en Windows.
 pub(super) fn send_pgid_signal(pgid: i32, sig: i32) {
     if pgid > 0 {
-        // SAFETY: `kill(-pgid, sig)` es una llamada POSIX estandar sobre el PGID
-        // creado con `process_group(0)` por este proceso.
-        unsafe {
-            let _ = kill(-pgid, sig);
+        #[cfg(unix)]
+        {
+            // SAFETY: `kill(-pgid, sig)` es una llamada POSIX estandar sobre el PGID
+            // creado con `process_group(0)` por este proceso.
+            unsafe {
+                let _ = kill(-pgid, sig);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = sig;
+            if let Ok(pid) = u32::try_from(pgid) {
+                let _ = nemo_platform::terminate_pid(pid);
+            }
         }
     }
 }
@@ -148,6 +171,14 @@ where
     for key in SAFE_VARS {
         if let Some(val) = lookup(key) {
             out.push((key.to_string(), val));
+        }
+    }
+    #[cfg(windows)]
+    for key in nemo_platform::env_safe::WINDOWS_REQUIRED_ENV_VARS {
+        if !out.iter().any(|(k, _)| k.eq_ignore_ascii_case(key))
+            && let Some(val) = lookup(key)
+        {
+            out.push(((*key).to_string(), val));
         }
     }
     for key in extra_allowed {
@@ -353,10 +384,10 @@ pub(super) fn build_opencode_command(
     append_repo_secret_masks(&mut b, repo_path);
     b.args(["--chdir", &repo_str, "--", "opencode", "run", prompt]);
     b.current_dir(repo_path)
-        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    configure_process_group(&mut b);
     Ok(b)
 }
 
@@ -484,10 +515,10 @@ pub(super) fn build_agy_command(
         b.args(["--effort", e]);
     }
     b.current_dir(repo_path)
-        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    configure_process_group(&mut b);
     Ok(b)
 }
 
@@ -548,10 +579,10 @@ pub(super) fn build_gate_command(
     b.env_remove("SCCACHE_CACHE_SIZE");
     b.env_remove("SCCACHE_SERVER_UDS");
     b.current_dir(repo_path)
-        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    configure_process_group(&mut b);
     Ok(b)
 }
 
