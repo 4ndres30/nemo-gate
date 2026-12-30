@@ -114,16 +114,7 @@ pub struct CachedPolicy {
 }
 
 fn metadata_inode(meta: &std::fs::Metadata) -> u64 {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        meta.ino()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = meta;
-        0
-    }
+    nemo_platform::fs_safe::file_identity(meta)
 }
 
 /// Estado compartido de la aplicacion.

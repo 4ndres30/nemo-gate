@@ -6,7 +6,7 @@
 use crate::error::GateError;
 use crate::redact::redact_text;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -62,14 +62,7 @@ pub struct AuditLogger {
 }
 
 fn open_read_nofollow(path: &Path) -> std::io::Result<fs::File> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc_o_nofollow());
-    }
-    opts.open(path)
+    nemo_platform::fs_safe::open_read_nofollow(path)
 }
 
 fn load_tail_state(path: &Path) -> (u64, String) {
@@ -188,7 +181,7 @@ impl AuditLogger {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| GateError::GitExec(format!("no se pudo crear dir audit: {e}")))?;
-            set_mode(parent, 0o700);
+            let _ = nemo_platform::fs_safe::set_owner_only_permissions(parent);
         }
 
         self.reject_symlink(&self.path)?;
@@ -235,15 +228,9 @@ impl AuditLogger {
     }
 
     fn reject_symlink(&self, path: &Path) -> Result<(), GateError> {
-        if let Ok(meta) = fs::symlink_metadata(path)
-            && meta.file_type().is_symlink()
-        {
-            return Err(GateError::PolicyDenied(format!(
-                "audit.jsonl no puede ser symlink: {}",
-                path.display()
-            )));
-        }
-        Ok(())
+        nemo_platform::fs_safe::reject_if_symlink_or_reparse(path).map_err(|e| {
+            GateError::PolicyDenied(format!("audit.jsonl no puede ser symlink: {e}"))
+        })
     }
 
     fn rotate_if_needed(&self) -> Result<(), GateError> {
@@ -256,12 +243,12 @@ impl AuditLogger {
             let dst = rotated_path(&self.path, idx + 1);
             if src.exists() {
                 let _ = fs::rename(&src, &dst);
-                set_mode(&dst, 0o600);
+                let _ = nemo_platform::fs_safe::set_owner_only_permissions(&dst);
             }
         }
         let first = rotated_path(&self.path, 1);
         let _ = fs::rename(&self.path, &first);
-        set_mode(&first, 0o600);
+        let _ = nemo_platform::fs_safe::set_owner_only_permissions(&first);
         Ok(())
     }
 }
@@ -270,38 +257,11 @@ fn rotated_path(base: &Path, idx: usize) -> PathBuf {
     PathBuf::from(format!("{}.{idx}", base.display()))
 }
 
-#[cfg(unix)]
-fn set_mode(path: &Path, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
-}
-
-#[cfg(not(unix))]
-fn set_mode(_path: &Path, _mode: u32) {}
-
 fn open_append_secure(path: &Path) -> Result<fs::File, GateError> {
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc_o_nofollow());
-    }
-    let f = opts
-        .open(path)
+    let f = nemo_platform::fs_safe::open_write_nofollow(path, false, false, true)
         .map_err(|e| GateError::GitExec(format!("no se pudo abrir audit.jsonl: {e}")))?;
-    set_mode(path, 0o600);
+    let _ = nemo_platform::fs_safe::set_owner_only_permissions(path);
     Ok(f)
-}
-
-#[cfg(target_os = "linux")]
-const fn libc_o_nofollow() -> i32 {
-    0o400_000
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-const fn libc_o_nofollow() -> i32 {
-    0
 }
 
 /// SHA-256 FIPS 180-4 puro en Rust (cero dependencias externas).

@@ -11,12 +11,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-const O_NOFOLLOW: i32 = 0o400000;
 const IMMUTABLE_KEYS: &[&str] = &["NEMO_GATE_TOKEN"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -220,13 +218,7 @@ fn write_env_atomic_0600(path: &Path, map: &BTreeMap<String, String>) -> Result<
         .and_then(|n| n.to_str())
         .unwrap_or("env");
     let tmp = path.with_file_name(format!(".{fname}.tmp.{}", std::process::id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .custom_flags(O_NOFOLLOW)
-        .open(&tmp)
+    let mut file = nemo_platform::fs_safe::open_write_nofollow(&tmp, false, true, false)
         .map_err(|e| GateError::GitExec(format!("no se pudo crear temporal env: {e}")))?;
     file.write_all(buf.as_bytes())
         .and_then(|()| file.sync_all())
@@ -234,9 +226,10 @@ fn write_env_atomic_0600(path: &Path, map: &BTreeMap<String, String>) -> Result<
             let _ = fs::remove_file(&tmp);
             GateError::GitExec(format!("error escribiendo temporal env: {e}"))
         })?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)).map_err(|e| {
+    drop(file);
+    nemo_platform::fs_safe::set_owner_only_permissions(&tmp).map_err(|e| {
         let _ = fs::remove_file(&tmp);
-        GateError::GitExec(format!("error permisos 0600 env: {e}"))
+        GateError::GitExec(format!("error permisos owner-only env: {e}"))
     })?;
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
@@ -368,10 +361,14 @@ mod tests {
             keys: vec![],
         };
         assert!(handle_env_manage_in_path(&set_p, &env_file).is_ok());
-        let mode = fs::metadata(&env_file)
-            .map(|m| m.permissions().mode() & 0o777)
-            .unwrap_or(0);
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&env_file)
+                .map(|m| m.permissions().mode() & 0o777)
+                .unwrap_or(0);
+            assert_eq!(mode, 0o600);
+        }
 
         let list_p = EnvManageParams {
             action: EnvManageAction::ListKeys,

@@ -737,6 +737,7 @@ name = "nemo-core"
 version = "0.1.0"
 dependencies = [
  "globset",
+ "nemo-platform",
  "nex0-kernels",
  "schemars",
  "serde",
@@ -757,6 +758,7 @@ dependencies = [
  "http",
  "nemo-compute",
  "nemo-core",
+ "nemo-platform",
  "nex0-kernels",
  "reqwest",
  "schemars",
@@ -767,6 +769,20 @@ dependencies = [
  "subtle",
  "thiserror 1.0.69",
  "tokio",
+]
+
+[[package]]
+name = "nemo-platform"
+version = "0.1.0"
+dependencies = [
+ "nemo-platform-win",
+]
+
+[[package]]
+name = "nemo-platform-win"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

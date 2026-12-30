@@ -11,6 +11,7 @@ schemars = "0.8"
 globset = "0.4"
 thiserror = "1"
 nex0-kernels = { path = "../nex0-kernels" }
+nemo-platform = { path = "../nemo-platform" }
 
 [lib]
 path = "src/lib.rs"

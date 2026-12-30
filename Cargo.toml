@@ -5,6 +5,8 @@ members = [
     "crates/nemo-gate",
     "crates/nex0-kernels",
     "crates/nemo-compute",
+    "crates/nemo-platform",
+    "crates/nemo-platform-win",
     "crates/xtask",
 ]
 

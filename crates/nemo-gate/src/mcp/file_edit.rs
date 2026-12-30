@@ -10,17 +10,11 @@ use nemo_core::error::GateError;
 use nemo_core::types::RepoSlug;
 use serde::Deserialize;
 use serde_json::Value;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
-
-#[cfg(target_os = "linux")]
-const O_NOFOLLOW: i32 = 0x20000;
-
-/// Verifica que ningun componente existente desde `repo_root` hasta `rel_path` sea un symlink.
+/// Verifica que ningun componente existente desde `repo_root` hasta `rel_path` sea un symlink o NTFS junction.
 pub(crate) fn reject_symlink_ancestors(repo_root: &Path, rel_path: &str) -> Result<PathBuf, GateError> {
     let mut cur = repo_root.to_path_buf();
     for comp in Path::new(rel_path).components() {
@@ -28,10 +22,10 @@ pub(crate) fn reject_symlink_ancestors(repo_root: &Path, rel_path: &str) -> Resu
             Component::Normal(seg) => {
                 cur.push(seg);
                 if let Ok(meta) = fs::symlink_metadata(&cur)
-                    && meta.file_type().is_symlink()
+                    && nemo_platform::fs_safe::is_symlink_or_reparse(&meta)
                 {
                     return Err(GateError::PolicyDenied(format!(
-                        "symlink prohibido en ruta: {}",
+                        "symlink o reparse point prohibido en ruta: {}",
                         cur.display()
                     )));
                 }
@@ -47,14 +41,9 @@ pub(crate) fn reject_symlink_ancestors(repo_root: &Path, rel_path: &str) -> Resu
     Ok(cur)
 }
 
-/// Abre y lee un archivo regular con `O_NOFOLLOW` (bloqueando symlinks en el destino final).
+/// Abre y lee un archivo regular con `O_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT`.
 pub(crate) fn read_file_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, GateError> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(target_os = "linux")]
-    opts.custom_flags(O_NOFOLLOW);
-
-    let mut file = opts.open(path).map_err(|e| {
+    let mut file = nemo_platform::fs_safe::open_read_nofollow(path).map_err(|e| {
         GateError::PolicyDenied(format!("no se puede abrir archivo sin symlink: {e}"))
     })?;
     let meta = file.metadata().map_err(|e| {
@@ -98,14 +87,8 @@ pub(crate) fn write_atomic_nofollow(
         std::process::id()
     );
     let tmp_path = full_path.with_file_name(tmp_name);
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(target_os = "linux")]
-    opts.custom_flags(O_NOFOLLOW);
-
-    let mut f: File = opts.open(&tmp_path).map_err(|e| {
-        GateError::GitExec(format!("no se pudo crear archivo temporal: {e}"))
-    })?;
+    let mut f: File = nemo_platform::fs_safe::open_write_nofollow(&tmp_path, false, true, false)
+        .map_err(|e| GateError::GitExec(format!("no se pudo crear archivo temporal: {e}")))?;
     f.write_all(bytes).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         GateError::GitExec(format!("no se pudo escribir temporal: {e}"))
@@ -114,6 +97,7 @@ pub(crate) fn write_atomic_nofollow(
         let _ = fs::remove_file(&tmp_path);
         GateError::GitExec(format!("no se pudo sincronizar temporal: {e}"))
     })?;
+    drop(f);
     fs::rename(&tmp_path, &full_path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         GateError::GitExec(format!("no se pudo renombrar archivo atomico: {e}"))
