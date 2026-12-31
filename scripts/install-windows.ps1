@@ -8,8 +8,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path,
-    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "nemo-gate"),
+    [string]$RepoRoot = "",
+    [string]$InstallDir = "",
     [string]$WorkspaceRoot = "C:/Proyectos",
     [string]$BindAddr = "127.0.0.1:8788",
     [ValidateSet("dev_workstation", "silicio_server")]
@@ -20,6 +20,20 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
+    $scriptDir = if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) {
+        $PSScriptRoot
+    } elseif ($MyInvocation.MyCommand.Path) {
+        Split-Path -Parent $MyInvocation.MyCommand.Path
+    } else {
+        Join-Path (Get-Location).Path "scripts"
+    }
+    $RepoRoot = (Resolve-Path (Join-Path $scriptDir "..")).Path
+}
+if ([string]::IsNullOrWhiteSpace($InstallDir)) {
+    $InstallDir = Join-Path $env:LOCALAPPDATA "nemo-gate"
+}
 
 function Write-Step([string]$Msg) {
     Write-Host "[nemo-gate][win] $Msg" -ForegroundColor Cyan
