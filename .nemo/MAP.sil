@@ -74,6 +74,7 @@ crates/nemo-platform/src/lib.rs | crate raiz 100% safe (#![forbid(unsafe_code)])
 crates/nemo-platform/src/fs_safe.rs | apertura nofollow (O_NOFOLLOW/FILE_FLAG_OPEN_REPARSE_POINT), anti-junction, permisos owner-only e identidad de archivo | is_symlink_or_reparse, reject_if_symlink_or_reparse, open_read_nofollow, open_write_nofollow, set_owner_only_permissions, file_identity
 crates/nemo-platform/src/env_safe.rs | variables de entorno obligatorias Windows, config dir canonico y validacion anti-shim .cmd/.bat | required_system_env_vars, default_config_dir, is_cmd_shim, has_cmd_metachars
 crates/nemo-platform-win/src/lib.rs | primitivas Win32 unsafe aisladas y auditadas (NTFS DACL owner-only y terminacion de procesos) | set_owner_only_dacl, terminate_pid
+crates/nemo-platform-win/src/job.rs | Windows Job Objects RAII (KILL_ON_JOB_CLOSE, CpuRate hard cap y tope de memoria) | WinJobGuard
 
 @edges
 nemo-gate/main -> nemo-gate/http, nemo-gate/mcp/mod, nemo-gate/github

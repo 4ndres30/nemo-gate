@@ -3,6 +3,8 @@
 //! Primitivas Win32 nativas aisladas y auditadas para `nemo-gate` v3.
 //! Todo codigo `unsafe` de plataforma Windows vive exclusivamente en este crate.
 
+pub mod job;
+
 #[cfg(windows)]
 mod win_impl {
     use std::ffi::OsStr;

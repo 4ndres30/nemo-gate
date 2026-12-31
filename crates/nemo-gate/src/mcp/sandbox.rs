@@ -300,16 +300,38 @@ fn new_bwrap_base() -> Result<Command, GateError> {
     Ok(b)
 }
 
-/// Construye el `Command` para lanzar `opencode` dentro de `bwrap` en modo fail-closed.
+/// Construye el `Command` para lanzar `opencode` dentro de `bwrap` en Linux
+/// o con entorno limpio + validacion anti-shim `.cmd`/`.bat` + Job Object en Windows.
 pub(super) fn build_opencode_command(
     repo_path: &Path,
     ephemeral_home: &Path,
     prompt: &str,
     extra_allowed: &[String],
 ) -> Result<Command, GateError> {
-    let repo_str = repo_path.to_string_lossy().to_string();
-    let eph_str = ephemeral_home.to_string_lossy().to_string();
-    let mut b = new_bwrap_base()?;
+    #[cfg(windows)]
+    {
+        let eph_str = ephemeral_home.to_string_lossy().to_string();
+        nemo_platform::validate_windows_argv("opencode", &["run", prompt])
+            .map_err(GateError::PolicyDenied)?;
+        let mut b = Command::new("opencode");
+        b.args(["run", prompt]);
+        apply_safe_env(&mut b, extra_allowed, Some(&eph_str));
+        b.env("RUSTC_WRAPPER", "");
+        b.env("CARGO_BUILD_JOBS", "2");
+        b.env_remove("SCCACHE_DIR");
+        b.env_remove("SCCACHE_CACHE_SIZE");
+        b.current_dir(repo_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        return Ok(b);
+    }
+
+    #[cfg(not(windows))]
+    {
+        let repo_str = repo_path.to_string_lossy().to_string();
+        let eph_str = ephemeral_home.to_string_lossy().to_string();
+        let mut b = new_bwrap_base()?;
 
     if let Ok(real_home) = env::var("HOME") {
         let real_home_path = PathBuf::from(&real_home);
@@ -389,6 +411,7 @@ pub(super) fn build_opencode_command(
         .stderr(Stdio::piped());
     configure_process_group(&mut b);
     Ok(b)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -522,14 +545,37 @@ pub(super) fn build_agy_command(
     Ok(b)
 }
 
-/// Construye el `Command` para ejecutar una puerta local dentro de `bwrap` fail-closed.
+/// Construye el `Command` para ejecutar una puerta local dentro de `bwrap` fail-closed en Linux
+/// o con entorno limpio + validacion anti-shim + Job Object en Windows.
 pub(super) fn build_gate_command(
     repo_path: &Path,
     cmd_binary: &str,
     cmd_args: &[String],
 ) -> Result<Command, GateError> {
-    let repo_str = repo_path.to_string_lossy().to_string();
-    let mut b = new_bwrap_base()?;
+    #[cfg(windows)]
+    {
+        let arg_refs: Vec<&str> = cmd_args.iter().map(String::as_str).collect();
+        nemo_platform::validate_windows_argv(cmd_binary, &arg_refs)
+            .map_err(GateError::PolicyDenied)?;
+        let mut b = Command::new(cmd_binary);
+        b.args(cmd_args);
+        apply_safe_env(&mut b, &[], None);
+        b.env("RUSTC_WRAPPER", "");
+        b.env("CARGO_BUILD_JOBS", "2");
+        b.env_remove("SCCACHE_DIR");
+        b.env_remove("SCCACHE_CACHE_SIZE");
+        b.env_remove("SCCACHE_SERVER_UDS");
+        b.current_dir(repo_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        return Ok(b);
+    }
+
+    #[cfg(not(windows))]
+    {
+        let repo_str = repo_path.to_string_lossy().to_string();
+        let mut b = new_bwrap_base()?;
     b.arg("--unshare-net");
 
     if let Ok(home) = env::var("HOME") {
@@ -584,6 +630,7 @@ pub(super) fn build_gate_command(
         .stderr(Stdio::piped());
     configure_process_group(&mut b);
     Ok(b)
+    }
 }
 
 /// Redacta secretos conocidos via `nemo_core::redact` y ademas oculta cualquier
@@ -608,6 +655,9 @@ pub(super) async fn run_child_bounded(
     mut cancel_rx: oneshot::Receiver<()>,
 ) -> Result<(bool, Option<i32>, String, String, bool, u64), GateError> {
     let pgid = child.id().and_then(|p| i32::try_from(p).ok()).unwrap_or(0);
+    let job_guard = child
+        .id()
+        .and_then(|pid| nemo_platform::ProcessJobGuard::attach_default(pid).ok());
     let mut stdout = child.stdout.take().ok_or_else(|| {
         GateError::OcBootMiss("no se pudo obtener stdout del subproceso".to_string())
     })?;
@@ -646,6 +696,9 @@ pub(super) async fn run_child_bounded(
                 Ok(Ok(status)) => Ok(Some(status)),
                 Ok(Err(error)) => Err(GateError::OcBootMiss(format!("error esperando subproceso: {error}"))),
                 Err(_elapsed) => {
+                    if let Some(ref jg) = job_guard {
+                        jg.terminate();
+                    }
                     send_pgid_signal(pgid, SIGTERM);
                     if tokio::time::timeout(Duration::from_secs(2), child.wait()).await.is_err() {
                         send_pgid_signal(pgid, SIGKILL);
@@ -657,6 +710,9 @@ pub(super) async fn run_child_bounded(
             }
         }
         _ = &mut cancel_rx => {
+            if let Some(ref jg) = job_guard {
+                jg.terminate();
+            }
             send_pgid_signal(pgid, SIGTERM);
             if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_err() {
                 send_pgid_signal(pgid, SIGKILL);
