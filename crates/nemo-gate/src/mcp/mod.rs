@@ -19,6 +19,7 @@ mod meta_graph;
 mod mp_dispatch;
 mod opencode;
 mod opencode_delta;
+mod opencode_v3;
 pub(crate) mod policy_manage;
 pub(crate) mod proc_util;
 mod sandbox;

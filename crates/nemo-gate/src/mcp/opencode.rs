@@ -6,6 +6,9 @@
 use super::opencode_delta::{
     audit_and_delta_rollback, format_wire_sil, snapshot_dirty_hashes, summarize_run_outcome,
 };
+use super::opencode_v3::{
+    build_resume_context, capture_redacted_diff, enrich_prompt, validate_role, WorktreeLease,
+};
 use super::sandbox::{
     build_agy_command, build_opencode_command, run_child_bounded, send_pgid_signal,
     validate_agy_effort, validate_agy_model, SIGKILL, SIGTERM,
@@ -46,7 +49,8 @@ struct ActiveJobGuard {
     children_map: Arc<DashMap<String, Arc<Mutex<Option<RunningJobHandle>>>>>,
     index_cache: Arc<DashMap<String, super::CachedIndex>>,
     ephemeral_home: Option<PathBuf>,
-    _repo_guard: OwnedMutexGuard<()>,
+    _worktree: Option<WorktreeLease>,
+    _repo_guard: Option<OwnedMutexGuard<()>>,
     _sem_permit: OwnedSemaphorePermit,
 }
 
@@ -102,6 +106,12 @@ impl AppState {
             timeout_secs: p.timeout_secs,
             async_mode: p.async_mode,
             auto_rollback: p.auto_rollback,
+            role: None,
+            model: None,
+            read_only: false,
+            post_gate: None,
+            resume_job_id: None,
+            use_worktree: false,
         };
         self.dispatch_agent_inner(base, AgentBackend::Agy { model, effort })
             .await
@@ -117,7 +127,18 @@ impl AppState {
             .map_err(|error| GateError::PolicyDenied(format!("repo invalido: {error}")))?;
         let policy = self.load_policy()?;
         policy.validate_repo(&slug)?;
-        policy.check_writable(&slug)?;
+        if !p.read_only {
+            policy.check_writable(&slug)?;
+        }
+        let validated_role = match p.role.as_deref() {
+            Some(r) if !r.trim().is_empty() => Some(validate_role(r)?),
+            _ => None,
+        };
+        if let Some(m) = p.model.as_deref()
+            && !m.trim().is_empty()
+        {
+            let _ = validate_agy_model(m)?;
+        }
         let repo_root = policy
             .local_path(&slug)
             .ok_or_else(|| {
@@ -150,18 +171,21 @@ impl AppState {
             p.timeout_secs.clamp(TIMEOUT_MIN_SECS, TIMEOUT_MAX_SECS)
         };
 
-        let mut full_prompt = String::new();
-        if let Some(hdr) = Self::read_state_header(Path::new(repo_root)) {
-            full_prompt.push_str(&hdr);
-            full_prompt.push_str("\n\n");
-        }
-        if !p.allowed_files.is_empty() {
-            full_prompt.push_str(&format!(
-                "ALCANCE ESTRICTO: solo puedes modificar estos archivos: {}.\n\n",
-                p.allowed_files.join(", ")
-            ));
-        }
-        full_prompt.push_str(&p.task_prompt);
+        let resume_ctx = match p.resume_job_id.as_deref() {
+            Some(rid) if !rid.trim().is_empty() => {
+                Some(build_resume_context(&self.opencode_jobs, slug.as_str(), rid.trim())?)
+            }
+            _ => None,
+        };
+        let state_hdr = Self::read_state_header(Path::new(repo_root));
+        let full_prompt = enrich_prompt(
+            state_hdr.as_deref(),
+            validated_role.as_deref(),
+            p.read_only,
+            &p.allowed_files,
+            resume_ctx.as_deref(),
+            &p.task_prompt,
+        );
 
         let (job_prefix, backend_name) = match &backend {
             AgentBackend::Opencode => ("oc", "opencode"),
@@ -188,30 +212,41 @@ impl AppState {
                 )
             })?;
 
-        match self.opencode_active.entry(slug_key.clone()) {
-            Entry::Occupied(existing) => {
-                return Err(GateError::RepoLocked(format!(
-                    "repositorio bloqueado por el trabajo activo {}",
-                    existing.get()
-                )));
+        let (worktree_lease, repo_guard) = if p.use_worktree {
+            let wt = WorktreeLease::create(Path::new(repo_root), &job_id)?;
+            (Some(wt), None)
+        } else {
+            match self.opencode_active.entry(slug_key.clone()) {
+                Entry::Occupied(existing) => {
+                    return Err(GateError::RepoLocked(format!(
+                        "repositorio bloqueado por el trabajo activo {}",
+                        existing.get()
+                    )));
+                }
+                Entry::Vacant(slot) => {
+                    slot.insert(job_id.clone());
+                }
             }
-            Entry::Vacant(slot) => {
-                slot.insert(job_id.clone());
-            }
-        }
 
-        let repo_lock = self.repo_lock(slug.as_str());
-        let repo_guard = match repo_lock.try_lock_owned() {
-            Ok(g) => g,
-            Err(_) => {
-                self.opencode_active.remove(&slug_key);
-                return Err(GateError::RepoLocked(
-                    "repositorio bloqueado por otro trabajo".to_string(),
-                ));
-            }
+            let repo_lock = self.repo_lock(slug.as_str());
+            let rg = match repo_lock.try_lock_owned() {
+                Ok(g) => g,
+                Err(_) => {
+                    self.opencode_active.remove(&slug_key);
+                    return Err(GateError::RepoLocked(
+                        "repositorio bloqueado por otro trabajo".to_string(),
+                    ));
+                }
+            };
+            (None, Some(rg))
         };
 
-        let ephemeral_home = PathBuf::from("/tmp/nemo-gate-jobs").join(&job_id);
+        let work_dir = worktree_lease
+            .as_ref()
+            .map(|wt| wt.path().to_string_lossy().into_owned())
+            .unwrap_or_else(|| repo_root.to_string());
+
+        let ephemeral_home = std::env::temp_dir().join("nemo-gate-jobs").join(&job_id);
         let _ = fs::create_dir_all(&ephemeral_home);
 
         let guard = ActiveJobGuard {
@@ -221,22 +256,23 @@ impl AppState {
             children_map: Arc::clone(&self.opencode_children),
             index_cache: Arc::clone(&self.index_cache),
             ephemeral_home: Some(ephemeral_home.clone()),
+            _worktree: worktree_lease,
             _repo_guard: repo_guard,
             _sem_permit: sem_permit,
         };
 
-        let base_head = git_cli::git_rev_parse_head(Path::new(repo_root)).unwrap_or_default();
-        let pre_snapshot = snapshot_dirty_hashes(repo_root)?;
+        let base_head = git_cli::git_rev_parse_head(Path::new(&work_dir)).unwrap_or_default();
+        let pre_snapshot = snapshot_dirty_hashes(&work_dir)?;
 
         let mut cmd = match &backend {
             AgentBackend::Opencode => build_opencode_command(
-                Path::new(repo_root),
+                Path::new(&work_dir),
                 &ephemeral_home,
                 &full_prompt,
                 &extra_allowed,
             )?,
             AgentBackend::Agy { model, effort } => build_agy_command(
-                Path::new(repo_root),
+                Path::new(&work_dir),
                 &ephemeral_home,
                 &full_prompt,
                 &extra_allowed,
@@ -274,10 +310,13 @@ impl AppState {
                     files_touched: Vec::new(),
                     first_err_line: None,
                     wire_sil: None,
+                    diff_stat: None,
+                    diff_patch: None,
+                    post_gate_ok: None,
                 },
             );
 
-            let repo_root_bg = repo_root.to_string();
+            let repo_root_bg = work_dir.clone();
             let repo_slug_bg = p.repo.clone();
             let policy_bg = policy.clone();
             let allowed_bg = p.allowed_files.clone();
@@ -320,6 +359,9 @@ impl AppState {
                                 files_touched: Vec::new(),
                                 first_err_line: Some(err_msg),
                                 wire_sil: Some(wire),
+                                diff_stat: None,
+                                diff_patch: None,
+                                post_gate_ok: None,
                             },
                         );
                         return;
@@ -349,6 +391,11 @@ impl AppState {
                     &audit,
                 );
 
+                let (diff_stat, diff_patch) = if !audit.files_touched.is_empty() {
+                    capture_redacted_diff(Path::new(&repo_root_bg))
+                } else {
+                    (None, None)
+                };
                 jobs_bg.insert(
                     job_id_bg.clone(),
                     OpencodeJobStatusResult {
@@ -365,6 +412,9 @@ impl AppState {
                         files_touched: audit.files_touched,
                         first_err_line: summary.first_err,
                         wire_sil: Some(summary.wire_sil),
+                        diff_stat,
+                        diff_patch,
+                        post_gate_ok: None,
                     },
                 );
             });
@@ -382,6 +432,9 @@ impl AppState {
                 files_touched: Vec::new(),
                 first_err_line: None,
                 wire_sil: None,
+                diff_stat: None,
+                diff_patch: None,
+                post_gate_ok: None,
             });
         }
 
@@ -396,17 +449,17 @@ impl AppState {
         .await?;
 
         let audit = audit_and_delta_rollback(
-            repo_root,
+            &work_dir,
             &policy,
             &base_head,
             &p.allowed_files,
             &pre_snapshot,
             ok,
-            p.auto_rollback,
+            p.auto_rollback || p.read_only,
             Some(&job_id),
         )
         .await;
-        let summary = summarize_run_outcome(
+        let mut summary = summarize_run_outcome(
             &p.repo,
             backend_name,
             ok,
@@ -416,6 +469,42 @@ impl AppState {
             &stderr,
             &audit,
         );
+        if p.read_only && !audit.files_touched.is_empty() {
+            summary.final_ok = false;
+            summary.status = "rolled_back".to_string();
+        }
+        let (diff_stat, diff_patch) = if !audit.files_touched.is_empty() && !p.read_only {
+            capture_redacted_diff(Path::new(&work_dir))
+        } else {
+            (None, None)
+        };
+        drop(_guard);
+
+        let post_gate_ok = if summary.final_ok
+            && !p.use_worktree
+            && let Some(ref gate_name) = p.post_gate
+            && !gate_name.trim().is_empty()
+        {
+            let g_res = self
+                .tool_run_local_gate(serde_json::json!({
+                    "repo": p.repo,
+                    "gate": gate_name.trim()
+                }))
+                .await;
+            let g_ok = g_res
+                .as_ref()
+                .ok()
+                .and_then(|v| v.get("ok"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !g_ok {
+                summary.final_ok = false;
+                summary.status = "failed".to_string();
+            }
+            Some(g_ok)
+        } else {
+            None
+        };
 
         to_value(DispatchOpencodeResult {
             repo: p.repo,
@@ -430,6 +519,9 @@ impl AppState {
             files_touched: audit.files_touched,
             first_err_line: summary.first_err,
             wire_sil: Some(summary.wire_sil),
+            diff_stat,
+            diff_patch,
+            post_gate_ok,
         })
     }
 

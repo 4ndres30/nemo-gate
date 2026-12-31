@@ -78,7 +78,7 @@ pub(super) fn normalize_json_schema(value: Value) -> Value {
     }
 }
 
-/// Compacta una entrada de herramienta MCP (descripcion <= 96 chars e `inputSchema` normalizado)
+/// Compacta una entrada de herramienta MCP (descripcion <= 80 chars e `inputSchema` normalizado)
 /// para garantizar el presupuesto global `<= 15360` bytes en `tools/list`.
 pub(super) fn compact_tool_entry(value: Value) -> Value {
     let Value::Object(mut map) = value else {
@@ -86,8 +86,8 @@ pub(super) fn compact_tool_entry(value: Value) -> Value {
     };
     if let Some(Value::String(desc)) = map.get_mut("description") {
         let first_line = desc.lines().next().unwrap_or("").trim();
-        let truncated: String = if first_line.chars().count() > 96 {
-            let mut s: String = first_line.chars().take(93).collect();
+        let truncated: String = if first_line.chars().count() > 80 {
+            let mut s: String = first_line.chars().take(77).collect();
             s.push_str("...");
             s
         } else {

@@ -60,6 +60,9 @@ fn make_job_status(job_id: &str, repo: &str, status: &str) -> OpencodeJobStatusR
         files_touched: Vec::new(),
         first_err_line: None,
         wire_sil: None,
+        diff_stat: None,
+        diff_patch: None,
+        post_gate_ok: None,
     }
 }
 

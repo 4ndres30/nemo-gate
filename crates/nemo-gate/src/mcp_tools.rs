@@ -266,6 +266,18 @@ pub struct DispatchOpencodeParams {
     /// Si es true y el gate falla (o toca un forbidden_path), se revierte el working tree.
     #[serde(default)]
     pub auto_rollback: bool,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub post_gate: Option<String>,
+    #[serde(default)]
+    pub resume_job_id: Option<String>,
+    #[serde(default)]
+    pub use_worktree: bool,
 }
 
 /// 15b. dispatch_agy: ejecuta una tarea de Antigravity CLI (`agy`) en un repositorio local.
@@ -309,6 +321,12 @@ pub struct DispatchOpencodeResult {
     pub first_err_line: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wire_sil: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_stat: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_patch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_gate_ok: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -337,6 +355,12 @@ pub struct OpencodeJobStatusResult {
     pub first_err_line: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wire_sil: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_stat: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_patch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_gate_ok: Option<bool>,
 }
 
 /// Parametros de `opencode_job_cancel`: cancela un trabajo asincrono de opencode.
