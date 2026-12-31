@@ -84,4 +84,4 @@ L5|hermetic_tests_ci_budget_live_upgrade|files=nemo-gate/src/mcp/{tests.rs,schem
 [CROSS_REPO_FOLLOWUPS]
 X1|DONE|commit=a1bea08|mp-silicio|deploy/mp-silicio.service:ExecStart_to_home_local_bin_and_honour_X-Idempotency-Key_on_payments_link
 X2|PENDING|wa-silicio|populate_META_APP_ID_META_BUSINESS_ID_META_WABA_ID_via_env_manage_wa_meta_after_L0
-X3|DONE|commit=6fc44e0|silicio-hub|sync_hw_profile_LENOVO_80SX_igpu_only_in_TOPOLOGY_sil|pending_verify=ta-silicio,terapeutas-australes-suite:MAP_sil
+X3|DONE|commits=silicio-hub@6fc44e0,terapeutas-australes-suite@16fc77e,ta-silicio@bca8c09|sync_hw_profile_LENOVO_80SX_igpu_only_in_TOPOLOGY_sil_and_MAP_sil
