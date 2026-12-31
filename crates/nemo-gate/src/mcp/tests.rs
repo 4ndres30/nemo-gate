@@ -19,6 +19,26 @@ fn ensure_workspace_cwd() {
     }
 }
 
+/// Construye un `AppState` con una politica portable en cache LKG apuntando al
+/// workspace actual (`CARGO_MANIFEST_DIR/../..`), valida tanto en Linux como en Windows.
+fn test_state_with_workspace_policy() -> Result<AppState, GateError> {
+    ensure_workspace_cwd();
+    let state = AppState::new(None)?;
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let ws_root = repo_root.parent().unwrap_or(repo_root);
+    let ws_str = ws_root.to_string_lossy().replace('\\', "/");
+    let repo_str = repo_root.to_string_lossy().replace('\\', "/");
+    let yaml = format!(
+        "version: 1\nworkspace_root: \"{ws_str}\"\nallowed_repos:\n  - name: \"4ndres30/nemo-gate\"\n    local_path: \"{repo_str}\"\n    auto_merge: false\nauto_merge_limits:\n  max_lines: 250\n  max_files: 8\n  allowed_branch_prefixes:\n    - \"feat/\"\nforbidden_paths:\n  - \".env\"\n  - \".env.*\"\n  - \"**/*.key\"\n"
+    );
+    let policy = Policy::load_from_text(&yaml)?;
+    state.update_policy_cache(std::path::Path::new(POLICY_PATH), policy, yaml.as_bytes());
+    Ok(state)
+}
+
 /// Devuelve si `valor` usa el esquema de autorizacion Bearer.
 /// Rechaza `Basic `, `?token=` y cualquier esquema distinto de Bearer.
 fn es_bearer_scheme(valor: &str) -> bool {
@@ -62,8 +82,7 @@ fn bearer_rechaza_query_token() {
 
 #[tokio::test]
 async fn run_local_gate_rechaza_gate_no_permitido() -> Result<(), GateError> {
-    ensure_workspace_cwd();
-    let state = AppState::new(None)?;
+    let state = test_state_with_workspace_policy()?;
     let params = json!({ "repo": "nemo-gate", "gate": "rm -rf" });
     let result = state.tool_run_local_gate(params).await;
     assert!(
@@ -75,8 +94,7 @@ async fn run_local_gate_rechaza_gate_no_permitido() -> Result<(), GateError> {
 
 #[tokio::test]
 async fn dispatch_opencode_rechaza_archivos_prohibidos() -> Result<(), GateError> {
-    ensure_workspace_cwd();
-    let state = AppState::new(None)?;
+    let state = test_state_with_workspace_policy()?;
     let params = json!({
         "repo": "nemo-gate",
         "task_prompt": "hola",
@@ -93,8 +111,7 @@ async fn dispatch_opencode_rechaza_archivos_prohibidos() -> Result<(), GateError
 
 #[tokio::test]
 async fn dispatch_agy_rechaza_archivos_prohibidos() -> Result<(), GateError> {
-    ensure_workspace_cwd();
-    let state = AppState::new(None)?;
+    let state = test_state_with_workspace_policy()?;
     let params = json!({
         "repo": "nemo-gate",
         "task_prompt": "hola",
@@ -111,8 +128,7 @@ async fn dispatch_agy_rechaza_archivos_prohibidos() -> Result<(), GateError> {
 
 #[tokio::test]
 async fn dispatch_agy_rechaza_effort_invalido() -> Result<(), GateError> {
-    ensure_workspace_cwd();
-    let state = AppState::new(None)?;
+    let state = test_state_with_workspace_policy()?;
     let params = json!({
         "repo": "nemo-gate",
         "task_prompt": "hola",
@@ -128,8 +144,7 @@ async fn dispatch_agy_rechaza_effort_invalido() -> Result<(), GateError> {
 
 #[tokio::test]
 async fn dispatch_agy_rechaza_model_flag_injection() -> Result<(), GateError> {
-    ensure_workspace_cwd();
-    let state = AppState::new(None)?;
+    let state = test_state_with_workspace_policy()?;
     let params = json!({
         "repo": "nemo-gate",
         "task_prompt": "hola",
@@ -152,8 +167,7 @@ fn all_tool_schemas_incluye_dispatch_agy() -> Result<(), GateError> {
 
 #[tokio::test]
 async fn opencode_job_status_rechaza_id_inexistente() -> Result<(), GateError> {
-    ensure_workspace_cwd();
-    let state = AppState::new(None)?;
+    let state = test_state_with_workspace_policy()?;
     let params = json!({ "job_id": "oc-no-existe" });
     let result = state.tool_opencode_job_status(params).await;
     assert!(
@@ -165,8 +179,7 @@ async fn opencode_job_status_rechaza_id_inexistente() -> Result<(), GateError> {
 
 #[tokio::test]
 async fn repo_search_usa_indice_en_cache() -> Result<(), GateError> {
-    ensure_workspace_cwd();
-    let state = AppState::new(None)?;
+    let state = test_state_with_workspace_policy()?;
     let params = json!({ "repo": "nemo-gate", "query": "RepoIndex", "max_hits": 10 });
     let value = state.tool_repo_search(params).await?;
     let source = value
@@ -204,8 +217,7 @@ async fn repo_locks_son_independientes_por_repo() -> Result<(), GateError> {
 
 #[tokio::test]
 async fn lock_scope_rechaza_scope_vacio() -> Result<(), GateError> {
-    ensure_workspace_cwd();
-    let state = AppState::new(None)?;
+    let state = test_state_with_workspace_policy()?;
     let params = json!({ "repo": "4ndres30/nemo-gate", "scope": "" });
     let result = state.tool_lock_scope(params).await;
     assert!(
@@ -217,8 +229,7 @@ async fn lock_scope_rechaza_scope_vacio() -> Result<(), GateError> {
 
 #[tokio::test]
 async fn lock_scope_rechaza_traversal() -> Result<(), GateError> {
-    ensure_workspace_cwd();
-    let state = AppState::new(None)?;
+    let state = test_state_with_workspace_policy()?;
     let params = json!({ "repo": "4ndres30/nemo-gate", "scope": "../../../etc/passwd" });
     let result = state.tool_lock_scope(params).await;
     assert!(
@@ -230,8 +241,7 @@ async fn lock_scope_rechaza_traversal() -> Result<(), GateError> {
 
 #[tokio::test]
 async fn lock_scope_rechaza_ruta_absoluta() -> Result<(), GateError> {
-    ensure_workspace_cwd();
-    let state = AppState::new(None)?;
+    let state = test_state_with_workspace_policy()?;
     let params = json!({ "repo": "4ndres30/nemo-gate", "scope": "/etc/passwd" });
     let result = state.tool_lock_scope(params).await;
     assert!(
@@ -243,8 +253,7 @@ async fn lock_scope_rechaza_ruta_absoluta() -> Result<(), GateError> {
 
 #[tokio::test]
 async fn lock_scope_rechaza_ruta_inexistente() -> Result<(), GateError> {
-    ensure_workspace_cwd();
-    let state = AppState::new(None)?;
+    let state = test_state_with_workspace_policy()?;
     let params = json!({ "repo": "4ndres30/nemo-gate", "scope": "ruta/que/no/existe.rs" });
     let result = state.tool_lock_scope(params).await;
     assert!(
@@ -256,8 +265,7 @@ async fn lock_scope_rechaza_ruta_inexistente() -> Result<(), GateError> {
 
 #[tokio::test]
 async fn repo_status_repo_no_permitido_devuelve_clean_false() -> Result<(), GateError> {
-    ensure_workspace_cwd();
-    let state = AppState::new(None)?;
+    let state = test_state_with_workspace_policy()?;
     let params = json!({ "repo": "nonexistent/repo" });
     let value = state.tool_repo_status(params).await?;
     let clean = value
@@ -275,8 +283,7 @@ async fn repo_status_repo_no_permitido_devuelve_clean_false() -> Result<(), Gate
 
 #[tokio::test]
 async fn repo_status_lee_estado_real_de_repo_local() -> Result<(), GateError> {
-    ensure_workspace_cwd();
-    let state = AppState::new(None)?;
+    let state = test_state_with_workspace_policy()?;
     let params = json!({ "repo": "4ndres30/nemo-gate" });
     let value = state.tool_repo_status(params).await?;
     let allowed = value
@@ -297,8 +304,7 @@ async fn repo_status_lee_estado_real_de_repo_local() -> Result<(), GateError> {
 
 #[tokio::test]
 async fn audit_snapshot_sin_pr_devuelve_head_sha_real() -> Result<(), GateError> {
-    ensure_workspace_cwd();
-    let state = AppState::new(None)?;
+    let state = test_state_with_workspace_policy()?;
     let params = json!({ "repo": "4ndres30/nemo-gate", "pr": null });
     let value = state.tool_audit_snapshot(params).await?;
     let snapshot = value
@@ -324,8 +330,7 @@ async fn audit_snapshot_sin_pr_devuelve_head_sha_real() -> Result<(), GateError>
 
 #[tokio::test]
 async fn submit_verdict_bloquea_merge_sin_auto_merge() -> Result<(), GateError> {
-    ensure_workspace_cwd();
-    let state = AppState::new(None)?;
+    let state = test_state_with_workspace_policy()?;
     let params = json!({ "repo": "4ndres30/terapeutas-australes-suite", "pr": 1, "verdict": "merge" });
     let result = state.tool_submit_verdict(params).await;
     assert!(
@@ -337,8 +342,7 @@ async fn submit_verdict_bloquea_merge_sin_auto_merge() -> Result<(), GateError> 
 
 #[tokio::test]
 async fn submit_verdict_rechaza_expected_head_sha_invalido() -> Result<(), GateError> {
-    ensure_workspace_cwd();
-    let state = AppState::new(None)?;
+    let state = test_state_with_workspace_policy()?;
     let params = json!({ "repo": "4ndres30/nemo-gate", "pr": 1, "verdict": "approve", "expected_head_sha": "invalido" });
     let result = state.tool_submit_verdict(params).await;
     assert!(
@@ -350,8 +354,7 @@ async fn submit_verdict_rechaza_expected_head_sha_invalido() -> Result<(), GateE
 
 #[tokio::test]
 async fn repo_search_max_hits_cero_usa_cincuenta() -> Result<(), GateError> {
-    ensure_workspace_cwd();
-    let state = AppState::new(None)?;
+    let state = test_state_with_workspace_policy()?;
     let params = json!({ "repo": "4ndres30/nemo-gate", "query": "fn", "max_hits": 0 });
     let value = state.tool_repo_search(params).await?;
     let max_hits = value.get("max_hits").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -368,8 +371,7 @@ async fn repo_search_max_hits_cero_usa_cincuenta() -> Result<(), GateError> {
 
 #[tokio::test]
 async fn file_read_rechaza_rango_invertido() -> Result<(), GateError> {
-    ensure_workspace_cwd();
-    let state = AppState::new(None)?;
+    let state = test_state_with_workspace_policy()?;
     let params = json!({ "repo": "4ndres30/nemo-gate", "path": "Cargo.toml", "start_line": 10, "end_line": 5 });
     let result = state.tool_file_read(params).await;
     assert!(
@@ -383,8 +385,7 @@ async fn file_read_rechaza_rango_invertido() -> Result<(), GateError> {
 
 #[tokio::test]
 async fn opencode_lock_rechaza_segundo_job_concurrent() -> Result<(), GateError> {
-    ensure_workspace_cwd();
-    let state = AppState::new(None)?;
+    let state = test_state_with_workspace_policy()?;
     state
         .opencode_active
         .insert("4ndres30/nemo-gate".to_string(), "oc-ya-corriendo".to_string());
@@ -412,8 +413,7 @@ async fn opencode_lock_rechaza_segundo_job_concurrent() -> Result<(), GateError>
 
 #[tokio::test]
 async fn opencode_concurrency_cap_rechaza_tercer_job() -> Result<(), GateError> {
-    ensure_workspace_cwd();
-    let state = AppState::new(None)?;
+    let state = test_state_with_workspace_policy()?;
     let _p1 = state.heavy_proc_sem.clone().try_acquire_owned();
     let _p2 = state.heavy_proc_sem.clone().try_acquire_owned();
     let params = json!({
@@ -638,8 +638,7 @@ async fn opencode_job_cancel_ya_terminal_no_falla() -> Result<(), GateError> {
 
 #[tokio::test]
 async fn ctx_checkpoint_rechaza_cas_mismatch() -> Result<(), GateError> {
-    ensure_workspace_cwd();
-    let state = AppState::new(None)?;
+    let state = test_state_with_workspace_policy()?;
     let result = state
         .tool_ctx_checkpoint(json!({
             "repo": "4ndres30/nemo-gate",

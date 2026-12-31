@@ -488,10 +488,9 @@ mod tests {
     use super::*;
 
     fn sample_policy_yaml(ws: &Path) -> String {
+        let ws_yaml = ws.to_string_lossy().replace('\\', "/");
         format!(
-            "version: 1\nworkspace_root: \"{}\"\nallowed_repos:\n  - name: \"4ndres30/nemo-gate\"\n    local_path: \"{}/nemo-gate\"\n    auto_merge: false\nauto_merge_limits:\n  max_lines: 250\n  max_files: 8\n  allowed_branch_prefixes:\n    - \"feat/\"\nforbidden_paths:\n  - \".env\"\n",
-            ws.display(),
-            ws.display()
+            "version: 1\nworkspace_root: \"{ws_yaml}\"\nallowed_repos:\n  - name: \"4ndres30/nemo-gate\"\n    local_path: \"{ws_yaml}/nemo-gate\"\n    auto_merge: false\nauto_merge_limits:\n  max_lines: 250\n  max_files: 8\n  allowed_branch_prefixes:\n    - \"feat/\"\nforbidden_paths:\n  - \".env\"\n"
         )
     }
 
@@ -522,7 +521,7 @@ mod tests {
             serde_json::json!({
                 "action": "upsert_repo",
                 "repo": "4ndres30/demo-app",
-                "local_path": format!("{}/demo-app", ws.display()),
+                "local_path": format!("{}/demo-app", ws.to_string_lossy().replace('\\', "/")),
                 "expected_hash": "0000000000000000"
             }),
         );
@@ -534,7 +533,7 @@ mod tests {
             serde_json::json!({
                 "action": "upsert_repo",
                 "repo": "4ndres30/demo-app",
-                "local_path": format!("{}/demo-app", ws.display()),
+                "local_path": format!("{}/demo-app", ws.to_string_lossy().replace('\\', "/")),
                 "expected_hash": hash
             }),
         );
@@ -573,7 +572,7 @@ mod tests {
             serde_json::json!({
                 "action": "upsert_repo",
                 "repo": "4ndres30/demo-lkg",
-                "local_path": format!("{}/demo-lkg", ws.display())
+                "local_path": format!("{}/demo-lkg", ws.to_string_lossy().replace('\\', "/"))
             }),
         );
         assert!(up.is_ok());

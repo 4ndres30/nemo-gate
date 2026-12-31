@@ -88,7 +88,7 @@ mod win_impl {
     pub fn terminate_pid(pid: u32) -> io::Result<()> {
         // SAFETY: llamada Win32 estandar con acceso minimo `PROCESS_TERMINATE`.
         let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
-        if handle.is_null() {
+        if handle == 0 {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: `handle` es valido y se cierra inmediatamente despues.

@@ -775,7 +775,7 @@ mod env_tests {
         let names: Vec<String> = found
             .iter()
             .filter_map(|p| p.strip_prefix(&dir).ok())
-            .map(|p| p.to_string_lossy().into_owned())
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
             .collect();
         assert_eq!(names.len(), 4);
         assert!(names.contains(&".env".to_string()));
