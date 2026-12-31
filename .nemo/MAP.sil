@@ -77,6 +77,7 @@ crates/nemo-platform/src/fs_safe.rs | apertura nofollow (O_NOFOLLOW/FILE_FLAG_OP
 crates/nemo-platform/src/env_safe.rs | variables de entorno obligatorias Windows, config dir canonico y validacion anti-shim .cmd/.bat | required_system_env_vars, default_config_dir, is_cmd_shim, has_cmd_metachars
 crates/nemo-platform-win/src/lib.rs | primitivas Win32 unsafe aisladas y auditadas (NTFS DACL owner-only y terminacion de procesos) | set_owner_only_dacl, terminate_pid
 crates/nemo-platform-win/src/job.rs | Windows Job Objects RAII (KILL_ON_JOB_CLOSE, CpuRate hard cap y tope de memoria) | WinJobGuard
+crates/nemo-platform-win/src/sysinfo.rs | telemetria Win32 nativa (GlobalMemoryStatusEx, GetTickCount64, GetSystemPowerStatus) sin subprocesos ni nvidia-smi | WinHostTelemetry, collect_telemetry
 
 @edges
 nemo-gate/main -> nemo-gate/http, nemo-gate/mcp/mod, nemo-gate/github

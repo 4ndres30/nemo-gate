@@ -47,14 +47,17 @@ pub fn host_status_tool_schema() -> Value {
     })
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn read_trimmed(path: &str) -> Option<String> {
     fs::read_to_string(path).ok().map(|s| s.trim().to_string())
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn read_trimmed_path(path: &Path) -> Option<String> {
     fs::read_to_string(path).ok().map(|s| s.trim().to_string())
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn parse_loadavg(text: &str) -> [Option<f64>; 3] {
     let mut parts = text.split_whitespace();
     let l1 = parts.next().and_then(|s| s.parse::<f64>().ok());
@@ -63,6 +66,7 @@ fn parse_loadavg(text: &str) -> [Option<f64>; 3] {
     [l1, l5, l15]
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn parse_uptime_secs(text: &str) -> Option<u64> {
     text.split_whitespace()
         .next()
@@ -71,6 +75,7 @@ fn parse_uptime_secs(text: &str) -> Option<u64> {
         .map(|v| v as u64)
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn parse_meminfo_kib(text: &str, key: &str) -> Option<u64> {
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix(key) {
@@ -83,6 +88,7 @@ fn parse_meminfo_kib(text: &str, key: &str) -> Option<u64> {
     None
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn parse_psi_some_avg10(text: &str) -> Option<f64> {
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("some ") {
@@ -96,6 +102,7 @@ fn parse_psi_some_avg10(text: &str) -> Option<f64> {
     None
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn read_cpu_temp_c() -> Option<f64> {
     let thermal_root = Path::new("/sys/class/thermal");
     let entries = fs::read_dir(thermal_root).ok()?;
@@ -128,6 +135,7 @@ fn read_cpu_temp_c() -> Option<f64> {
     fallback
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn read_battery() -> (Option<u8>, Option<String>, Option<u8>) {
     for bat in ["BAT1", "BAT0"] {
         let base = format!("/sys/class/power_supply/{bat}");
@@ -143,6 +151,7 @@ fn read_battery() -> (Option<u8>, Option<String>, Option<u8>) {
     (None, None, None)
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DrmGpuInfo {
     topology: String,
@@ -155,6 +164,7 @@ struct DrmGpuInfo {
 
 /// Auto-detecta tarjetas DRM (`card*`) sin despertar ninguna dGPU.
 /// Si no hay dGPU (ej. LENOVO 80SX Intel HD 520 iGPU-only), devuelve `igpu_only` y `d3cold_ok = true`.
+#[cfg_attr(windows, allow(dead_code))]
 fn detect_drm_gpu(drm_root: &Path) -> DrmGpuInfo {
     let mut dgpu_dev: Option<std::path::PathBuf> = None;
     let mut igpu_dev: Option<std::path::PathBuf> = None;
@@ -224,57 +234,87 @@ fn detect_drm_gpu(drm_root: &Path) -> DrmGpuInfo {
 
 /// Recolecta la instantánea de salud del host sin ejecutar procesos externos.
 pub fn collect_host_status() -> HostStatusSnapshot {
-    let uptime_secs = read_trimmed("/proc/uptime").and_then(|s| parse_uptime_secs(&s));
-    let loadavg = read_trimmed("/proc/loadavg")
-        .map(|s| parse_loadavg(&s))
-        .unwrap_or([None, None, None]);
-    let cpu_temp_c = read_cpu_temp_c();
-    let asus_thermal_policy =
-        read_trimmed("/sys/devices/platform/asus-nb-wmi/throttle_thermal_policy")
-            .and_then(|s| s.parse::<u8>().ok());
+    #[cfg(windows)]
+    {
+        let win = nemo_platform::collect_win_telemetry().unwrap_or_default();
+        return HostStatusSnapshot {
+            uptime_secs: win.uptime_secs,
+            loadavg: [None, None, None],
+            cpu_temp_c: None,
+            asus_thermal_policy: None,
+            gpu_topology: "windows_wddm".to_string(),
+            dgpu_present: false,
+            gpu_runtime_status: None,
+            gpu_power_control: None,
+            gpu_audio_runtime_status: None,
+            gpu_d3cold_ok: true,
+            battery_capacity_pct: win.battery_capacity_pct,
+            battery_status: win.battery_status,
+            battery_charge_threshold_pct: None,
+            mem_total_mib: win.mem_total_mib,
+            mem_available_mib: win.mem_available_mib,
+            swap_total_mib: win.swap_total_mib,
+            swap_free_mib: win.swap_free_mib,
+            zram_active: false,
+            memory_psi_some_avg10: None,
+            cpu_psi_some_avg10: None,
+        };
+    }
 
-    let drm = detect_drm_gpu(Path::new("/sys/class/drm"));
+    #[cfg(not(windows))]
+    {
+        let uptime_secs = read_trimmed("/proc/uptime").and_then(|s| parse_uptime_secs(&s));
+        let loadavg = read_trimmed("/proc/loadavg")
+            .map(|s| parse_loadavg(&s))
+            .unwrap_or([None, None, None]);
+        let cpu_temp_c = read_cpu_temp_c();
+        let asus_thermal_policy =
+            read_trimmed("/sys/devices/platform/asus-nb-wmi/throttle_thermal_policy")
+                .and_then(|s| s.parse::<u8>().ok());
 
-    let (battery_capacity_pct, battery_status, battery_charge_threshold_pct) = read_battery();
+        let drm = detect_drm_gpu(Path::new("/sys/class/drm"));
 
-    let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let mem_total_mib = parse_meminfo_kib(&meminfo, "MemTotal:").map(|k| k / 1024);
-    let mem_available_mib = parse_meminfo_kib(&meminfo, "MemAvailable:").map(|k| k / 1024);
-    let swap_total_mib = parse_meminfo_kib(&meminfo, "SwapTotal:").map(|k| k / 1024);
-    let swap_free_mib = parse_meminfo_kib(&meminfo, "SwapFree:").map(|k| k / 1024);
+        let (battery_capacity_pct, battery_status, battery_charge_threshold_pct) = read_battery();
 
-    let zram_active = fs::read_to_string("/proc/swaps")
-        .map(|s| s.contains("/dev/zram"))
-        .unwrap_or(false);
+        let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        let mem_total_mib = parse_meminfo_kib(&meminfo, "MemTotal:").map(|k| k / 1024);
+        let mem_available_mib = parse_meminfo_kib(&meminfo, "MemAvailable:").map(|k| k / 1024);
+        let swap_total_mib = parse_meminfo_kib(&meminfo, "SwapTotal:").map(|k| k / 1024);
+        let swap_free_mib = parse_meminfo_kib(&meminfo, "SwapFree:").map(|k| k / 1024);
 
-    let memory_psi_some_avg10 = fs::read_to_string("/proc/pressure/memory")
-        .ok()
-        .and_then(|s| parse_psi_some_avg10(&s));
-    let cpu_psi_some_avg10 = fs::read_to_string("/proc/pressure/cpu")
-        .ok()
-        .and_then(|s| parse_psi_some_avg10(&s));
+        let zram_active = fs::read_to_string("/proc/swaps")
+            .map(|s| s.contains("/dev/zram"))
+            .unwrap_or(false);
 
-    HostStatusSnapshot {
-        uptime_secs,
-        loadavg,
-        cpu_temp_c,
-        asus_thermal_policy,
-        gpu_topology: drm.topology,
-        dgpu_present: drm.dgpu_present,
-        gpu_runtime_status: drm.runtime_status,
-        gpu_power_control: drm.power_control,
-        gpu_audio_runtime_status: drm.audio_runtime_status,
-        gpu_d3cold_ok: drm.d3cold_ok,
-        battery_capacity_pct,
-        battery_status,
-        battery_charge_threshold_pct,
-        mem_total_mib,
-        mem_available_mib,
-        swap_total_mib,
-        swap_free_mib,
-        zram_active,
-        memory_psi_some_avg10,
-        cpu_psi_some_avg10,
+        let memory_psi_some_avg10 = fs::read_to_string("/proc/pressure/memory")
+            .ok()
+            .and_then(|s| parse_psi_some_avg10(&s));
+        let cpu_psi_some_avg10 = fs::read_to_string("/proc/pressure/cpu")
+            .ok()
+            .and_then(|s| parse_psi_some_avg10(&s));
+
+        HostStatusSnapshot {
+            uptime_secs,
+            loadavg,
+            cpu_temp_c,
+            asus_thermal_policy,
+            gpu_topology: drm.topology,
+            dgpu_present: drm.dgpu_present,
+            gpu_runtime_status: drm.runtime_status,
+            gpu_power_control: drm.power_control,
+            gpu_audio_runtime_status: drm.audio_runtime_status,
+            gpu_d3cold_ok: drm.d3cold_ok,
+            battery_capacity_pct,
+            battery_status,
+            battery_charge_threshold_pct,
+            mem_total_mib,
+            mem_available_mib,
+            swap_total_mib,
+            swap_free_mib,
+            zram_active,
+            memory_psi_some_avg10,
+            cpu_psi_some_avg10,
+        }
     }
 }
 

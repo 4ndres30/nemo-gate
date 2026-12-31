@@ -4,6 +4,7 @@
 //! Todo codigo `unsafe` de plataforma Windows vive exclusivamente en este crate.
 
 pub mod job;
+pub mod sysinfo;
 
 #[cfg(windows)]
 mod win_impl {

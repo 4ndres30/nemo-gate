@@ -245,9 +245,9 @@ fn validate_elf_and_install_atomic(
     let bytes = fs::read(src).map_err(|e| {
         GateError::GateBuildFail(format!("no se pudo leer binario {}: {e}", src.display()))
     })?;
-    if bytes.len() < 4 || &bytes[..4] != b"\x7fELF" {
+    if let Err(reason) = nemo_platform::validate_native_executable(&bytes) {
         return Err(GateError::GateBuildFail(format!(
-            "preflight ELF fallo en {}: cabecera invalida",
+            "preflight binario fallo en {}: {reason}",
             src.display()
         )));
     }
@@ -293,6 +293,12 @@ fn validate_elf_and_install_atomic(
         let _ = fs::remove_file(&tmp);
         GateError::GitExec(format!("error permisos 0755: {e}"))
     })?;
+    #[cfg(windows)]
+    if dst.is_file() {
+        let old_slot = dst_dir.join(format!("{bin_name}.old.{}", std::process::id()));
+        let _ = fs::remove_file(&old_slot);
+        let _ = fs::rename(&dst, &old_slot);
+    }
     fs::rename(&tmp, &dst).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         GateError::GitExec(format!("error rename anti-ETXTBSY {}: {e}", dst.display()))
@@ -621,10 +627,26 @@ mod tests {
         let src = dir.join("nemo-gate");
         let dst_dir = dir.join("bin");
         assert!(fs::create_dir_all(&dir).is_ok());
-        let mut elf_v1 = b"\x7fELF".to_vec();
-        elf_v1.extend_from_slice(b"_V1_OLD");
-        let mut elf_v2 = b"\x7fELF".to_vec();
-        elf_v2.extend_from_slice(b"_V2_NEW");
+        let make_bin = |tag: &[u8]| -> Vec<u8> {
+            #[cfg(windows)]
+            {
+                let mut pe = vec![0u8; 0x44];
+                pe[0] = b'M';
+                pe[1] = b'Z';
+                pe[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+                pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+                pe.extend_from_slice(tag);
+                pe
+            }
+            #[cfg(not(windows))]
+            {
+                let mut elf = b"\x7fELF".to_vec();
+                elf.extend_from_slice(tag);
+                elf
+            }
+        };
+        let elf_v1 = make_bin(b"_V1_OLD");
+        let elf_v2 = make_bin(b"_V2_NEW");
         assert!(fs::create_dir_all(&dst_dir).is_ok());
         assert!(fs::write(dst_dir.join("nemo-gate"), &elf_v1).is_ok());
         assert!(fs::write(&src, &elf_v2).is_ok());
