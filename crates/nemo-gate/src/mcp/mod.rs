@@ -22,6 +22,7 @@ mod opencode_delta;
 mod opencode_v3;
 pub(crate) mod policy_manage;
 pub(crate) mod proc_util;
+pub mod profile;
 mod sandbox;
 mod schema;
 mod ta_dispatch;
@@ -135,6 +136,8 @@ pub struct AppState {
     pub heavy_proc_sem: Arc<Semaphore>,
     /// Orden de insercion de job_ids para eviccion FIFO (maximo 50, LOGS_LRU50).
     pub opencode_order: Arc<Mutex<VecDeque<String>>>,
+    /// Perfil MCP activo (`silicio_server` o `dev_workstation`).
+    pub profile: profile::McpProfile,
 }
 
 impl AppState {
@@ -150,7 +153,14 @@ impl AppState {
             opencode_cancelled: Arc::new(DashMap::new()),
             heavy_proc_sem: proc_util::heavy_proc_semaphore(),
             opencode_order: Arc::new(Mutex::new(VecDeque::new())),
+            profile: profile::McpProfile::from_env(),
         })
+    }
+
+    /// Sobrescribe el perfil MCP activo (constructor fluido para CLI/tests).
+    pub fn with_profile(mut self, profile: profile::McpProfile) -> Self {
+        self.profile = profile;
+        self
     }
 
     /// Devuelve (o crea) el mutex de exclusion mutua para un repositorio,
@@ -182,7 +192,11 @@ impl AppState {
                 Some(to_value(serde_json::json!({
                     "protocolVersion": client_proto,
                     "capabilities": { "tools": { "listChanged": false } },
-                    "serverInfo": { "name": "nemo-gate", "version": "0.1.0" },
+                    "serverInfo": {
+                        "name": "nemo-gate",
+                        "version": "0.1.0",
+                        "profile": self.profile.as_str(),
+                    },
                 }))?)
             }
             "notifications/initialized" => None,
@@ -216,7 +230,16 @@ impl AppState {
                 schemas.push(env_manage::env_manage_tool_schema());
                 schemas.push(mp_dispatch::mp_dispatch_tool_schema());
                 schemas.push(ta_dispatch::ta_dispatch_tool_schema());
-                let schemas: Vec<Value> = schemas.into_iter().map(compact_tool_entry).collect();
+                let schemas: Vec<Value> = schemas
+                    .into_iter()
+                    .filter(|entry| {
+                        entry
+                            .get("name")
+                            .and_then(|n| n.as_str())
+                            .is_some_and(|n| self.profile.allows_tool(n))
+                    })
+                    .map(compact_tool_entry)
+                    .collect();
                 Some(to_value(serde_json::json!({ "tools": schemas }))?)
             }
             "tools/call" => Some(self.handle_tool_call(params).await?),
@@ -295,7 +318,10 @@ impl AppState {
             .and_then(|n| n.as_str())
             .ok_or_else(|| GateError::InvalidParams("falta params.name".to_string()))?;
         let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
-        let result: Result<Value, GateError> = match name {
+        let result: Result<Value, GateError> = if let Err(err) = self.profile.check_tool_allowed(name) {
+            Err(err)
+        } else {
+            match name {
             "repo_status" => self.tool_repo_status(arguments).await,
             "lock_scope" => self.tool_lock_scope(arguments).await,
             "run_gates" => self.tool_run_gates(arguments).await,
@@ -339,6 +365,7 @@ impl AppState {
                     "herramienta desconocida: {name}"
                 )))
             }
+        }
         };
         match result {
             Ok(value) => {

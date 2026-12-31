@@ -723,3 +723,77 @@ async fn mcp_tools_list_respects_38_tools_and_15kib_budget() -> Result<(), GateE
     assert!(compact.len() <= 15_360, "tools/list excede 15360B: {}B", compact.len());
     Ok(())
 }
+
+#[tokio::test]
+async fn mcp_dev_workstation_profile_respects_25_tools_10kib_and_blocks_server_tools()
+-> Result<(), GateError> {
+    let state = AppState::new(None)?.with_profile(super::profile::McpProfile::DevWorkstation);
+    let resp = state
+        .handle_request(json!({
+            "jsonrpc": "2.0",
+            "id": 43,
+            "method": "tools/list",
+            "params": {}
+        }))
+        .await?;
+    let body = match resp {
+        Some(v) => v,
+        None => unreachable!("tools/list debe devolver respuesta"),
+    };
+    let result = body.get("result").cloned().unwrap_or(Value::Null);
+    let tools = result
+        .get("tools")
+        .and_then(|t| t.as_array())
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        tools.len() <= super::profile::DEV_WORKSTATION_MAX_TOOLS,
+        "dev_workstation excede 25 tools: {}",
+        tools.len()
+    );
+    let names: std::collections::BTreeSet<String> = tools
+        .iter()
+        .filter_map(|t| t.get("name").and_then(|n| n.as_str()).map(String::from))
+        .collect();
+    assert!(names.contains("dispatch_opencode"));
+    assert!(!names.contains("wa_dispatch"));
+    assert!(!names.contains("ta_dispatch"));
+    let compact = serde_json::to_string(&result).unwrap_or_default();
+    assert!(
+        compact.len() <= super::profile::DEV_WORKSTATION_MAX_BYTES,
+        "dev_workstation tools/list excede 10240B: {}B",
+        compact.len()
+    );
+
+    let blocked = state
+        .handle_request(json!({
+            "jsonrpc": "2.0",
+            "id": 44,
+            "method": "tools/call",
+            "params": { "name": "wa_dispatch", "arguments": { "action": "health" } }
+        }))
+        .await?;
+    let blocked_str = serde_json::to_string(&blocked).unwrap_or_default();
+    assert!(
+        blocked_str.contains("E_POLICY_DENIED"),
+        "wa_dispatch debe bloquearse fail-closed en dev_workstation: {blocked_str}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn dispatch_opencode_rechaza_rutas_windows_ads_y_absolutas_en_allowed_files()
+-> Result<(), GateError> {
+    let state = test_state_with_workspace_policy()?;
+    for bad in ["src/lib.rs:ads", "CON", "/etc/passwd", "POLICY.YAML"] {
+        let params = json!({
+            "repo": "nemo-gate",
+            "task_prompt": "hola",
+            "allowed_files": [bad],
+            "timeout_secs": 30,
+        });
+        let res = state.tool_dispatch_opencode(params).await;
+        assert!(res.is_err(), "ruta peligrosa debe rechazarse: {bad}");
+    }
+    Ok(())
+}

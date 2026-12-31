@@ -147,6 +147,7 @@ impl AppState {
 
         let extra_allowed = policy.allowed_env(&slug);
 
+        let mut canonical_allowed = Vec::with_capacity(p.allowed_files.len());
         for path in &p.allowed_files {
             if Path::new(path)
                 .components()
@@ -156,10 +157,13 @@ impl AppState {
                     "archivo no permitido (escape con ..): {path}"
                 )));
             }
-            if policy.forbidden.is_match(path) {
-                return Err(GateError::GateSecBlock(format!("archivo prohibido: {path}")));
+            let norm = policy.normalize_and_check_rel_path(path)?;
+            if policy.forbidden.is_match(&norm) {
+                return Err(GateError::GateSecBlock(format!("archivo prohibido: {norm}")));
             }
+            canonical_allowed.push(norm);
         }
+        let allowed_files = canonical_allowed;
 
         const TIMEOUT_MIN_SECS: u64 = 5;
         const TIMEOUT_MAX_SECS: u64 = 300;
@@ -182,7 +186,7 @@ impl AppState {
             state_hdr.as_deref(),
             validated_role.as_deref(),
             p.read_only,
-            &p.allowed_files,
+            &allowed_files,
             resume_ctx.as_deref(),
             &p.task_prompt,
         );
@@ -319,7 +323,7 @@ impl AppState {
             let repo_root_bg = work_dir.clone();
             let repo_slug_bg = p.repo.clone();
             let policy_bg = policy.clone();
-            let allowed_bg = p.allowed_files.clone();
+            let allowed_bg = allowed_files.clone();
             let auto_rollback_bg = p.auto_rollback;
             let extra_allowed_bg = extra_allowed.clone();
             let jobs_bg = Arc::clone(&self.opencode_jobs);
