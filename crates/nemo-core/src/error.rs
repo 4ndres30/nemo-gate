@@ -51,6 +51,8 @@ pub enum GateError {
     SandboxDenied(String),
     #[error("E_CTOK_REQUIRED: {0}")]
     CtokRequired(String),
+    #[error("E_PEER_BUSY: {0}")]
+    PeerBusy(String),
 }
 
 impl GateError {
@@ -79,6 +81,7 @@ impl GateError {
             GateError::Serialization(_) => "E_SERIALIZATION",
             GateError::SandboxDenied(_) => "E_SANDBOX_DENIED",
             GateError::CtokRequired(_) => "E_CTOK_REQUIRED",
+            GateError::PeerBusy(_) => "E_PEER_BUSY",
         }
     }
 
@@ -86,7 +89,7 @@ impl GateError {
     pub fn retry_policy(&self) -> &'static str {
         match self {
             GateError::ConcurrencyCap(_) => "YES:WAIT15",
-            GateError::DaemonUnreachable(_) => "YES:WAIT5",
+            GateError::DaemonUnreachable(_) | GateError::PeerBusy(_) => "YES:WAIT5",
             GateError::StateCas(_) | GateError::OcJobTimeout(_) | GateError::GateBuildFail(_) => {
                 "YES:1"
             }
@@ -107,5 +110,7 @@ mod tests {
         assert_eq!(GateError::SandboxDenied("x".into()).code(), "E_SANDBOX_DENIED");
         assert_eq!(GateError::CtokRequired("x".into()).code(), "E_CTOK_REQUIRED");
         assert_eq!(GateError::CtokRequired("x".into()).retry_policy(), "NO");
+        assert_eq!(GateError::PeerBusy("x".into()).code(), "E_PEER_BUSY");
+        assert_eq!(GateError::PeerBusy("x".into()).retry_policy(), "YES:WAIT5");
     }
 }

@@ -81,9 +81,15 @@ enum AgentBackend {
 
 impl AppState {
     pub(super) async fn tool_dispatch_opencode(&self, params: Value) -> Result<Value, GateError> {
-        let p: DispatchOpencodeParams = from_value(params).map_err(|error| {
+        let p: DispatchOpencodeParams = from_value(params.clone()).map_err(|error| {
             GateError::InvalidParams(format!("parametros dispatch_opencode invalidos: {error}"))
         })?;
+        let target = crate::peer::TargetNode::parse(p.target_node.as_deref())?;
+        if let Some(remote_res) =
+            crate::peer::maybe_forward_to_peer(target, "dispatch_opencode", &params).await?
+        {
+            return Ok(remote_res);
+        }
         self.dispatch_agent_inner(p, AgentBackend::Opencode).await
     }
 
@@ -112,6 +118,7 @@ impl AppState {
             post_gate: None,
             resume_job_id: None,
             use_worktree: false,
+            target_node: None,
         };
         self.dispatch_agent_inner(base, AgentBackend::Agy { model, effort })
             .await

@@ -160,9 +160,15 @@ pub(super) fn summarize_state_3lines(state_hash: &str, content: &str) -> String 
 
 impl AppState {
     pub(super) async fn tool_run_local_gate(&self, params: Value) -> Result<Value, GateError> {
-        let p: RunLocalGateParams = from_value(params).map_err(|error| {
+        let p: RunLocalGateParams = from_value(params.clone()).map_err(|error| {
             GateError::InvalidParams(format!("parametros run_local_gate invalidos: {error}"))
         })?;
+        let target = crate::peer::TargetNode::parse(p.target_node.as_deref())?;
+        if let Some(remote_res) =
+            crate::peer::maybe_forward_to_peer(target, "run_local_gate", &params).await?
+        {
+            return Ok(remote_res);
+        }
         let slug_str = normalize_slug(&p.repo);
         let slug = RepoSlug::new(&slug_str)
             .map_err(|error| GateError::PolicyDenied(format!("repo invalido: {error}")))?;

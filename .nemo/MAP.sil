@@ -39,6 +39,7 @@ crates/nemo-gate/src/http_oauth.rs | handlers Axum OAuth 2.1 (/.well-known/*, /o
 crates/nemo-gate/src/oauth.rs | flujo OAuth 2.1 + PKCE para clientes MCP remotos | OAuthState, authorize, token
 crates/nemo-gate/src/github.rs | cliente HTTP/2 GitHub (PRs, checks, tree, search, merge) | GitHubClient, inspect_pr, ci_is_green, post_review, merge_pr
 crates/nemo-gate/src/mcp_tools.rs | contratos tipados y JSON Schemas de tools MCP | all_tool_schemas, parse_verdict
+crates/nemo-gate/src/peer.rs | canal Peer Dual-Mode Mesh W6 (/peer/v1/health, /peer/v1/dispatch, HMAC mutuo, probe 2s, E_PEER_BUSY, target_node) | TargetNode, PeerConfig, maybe_forward_to_peer, handle_peer_health, handle_peer_dispatch
 crates/nemo-gate/src/repo_ops.rs | operaciones de escritura controlada con CAS FNV-1a, base64, O_NOFOLLOW y alta de repos | create_repo, file_write
 
 # domain: mcp-handlers (modulo mcp/ descompuesto por dominio semantico)

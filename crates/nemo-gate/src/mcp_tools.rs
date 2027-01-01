@@ -239,6 +239,8 @@ pub struct ReadAiMapResult {
 pub struct RunLocalGateParams {
     pub repo: String,
     pub gate: String,
+    #[serde(default)]
+    pub target_node: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, JsonSchema)]
@@ -278,6 +280,8 @@ pub struct DispatchOpencodeParams {
     pub resume_job_id: Option<String>,
     #[serde(default)]
     pub use_worktree: bool,
+    #[serde(default)]
+    pub target_node: Option<String>,
 }
 
 /// 15b. dispatch_agy: ejecuta una tarea de Antigravity CLI (`agy`) en un repositorio local.

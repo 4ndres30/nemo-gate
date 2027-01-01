@@ -193,6 +193,8 @@ pub async fn run(config: HttpConfig) -> Result<(), GateError> {
             get(oauth_authorize_get).post(oauth_authorize_post),
         )
         .route("/oauth/token", post(oauth_token_handler))
+        .route("/peer/v1/health", get(peer_health_handler))
+        .route("/peer/v1/dispatch", post(peer_dispatch_handler))
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .with_state(http_state);
 
@@ -219,6 +221,21 @@ async fn health_handler() -> Response {
     let body = serde_json::to_string(&HealthBody { ok: true })
         .unwrap_or_else(|_| "{\"ok\":true}".to_string());
     body.into_response()
+}
+
+async fn peer_health_handler(
+    State(http_state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+) -> Response {
+    crate::peer::handle_peer_health(&http_state.config.state, &headers).await
+}
+
+async fn peer_dispatch_handler(
+    State(http_state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    crate::peer::handle_peer_dispatch(&http_state.config.state, &headers, body).await
 }
 
 /// Redacta posibles tokens en la ruta para logs de stderr.
