@@ -195,7 +195,7 @@ Set-Content -Path $runnerPath -Value $runnerBody -Encoding UTF8
 # 8. Registrar Scheduled Task de usuario (sin requerir elevacion admin)
 if (-not $SkipTask) {
     $taskName = "NemoGateDaemon"
-    $pwshBin = if (Get-Command pwsh -ErrorAction SilentlyContinue) { "pwsh.exe" } else { "powershell.exe" }
+    $pwshBin = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
     $action = New-ScheduledTaskAction `
         -Execute $pwshBin `
         -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$runnerPath`"" `
