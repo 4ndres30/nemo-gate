@@ -8,6 +8,7 @@ pub mod http;
 pub mod mcp;
 pub mod mcp_tools;
 pub mod peer;
+pub mod peer_env;
 pub mod repo_ops;
 
 use nemo_core::error::GateError;

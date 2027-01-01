@@ -5,7 +5,7 @@
 //! ping, tools/list y tools/call. Nada se imprime en stdout al arrancar.
 
 mod cli_ctl;
-mod env_manage;
+pub(crate) mod env_manage;
 pub(crate) mod file_edit;
 mod fs_tools;
 mod gates;

@@ -7,7 +7,7 @@
 
 use nemo_core::audit::{AuditInput, AuditLogger};
 use nemo_core::error::GateError;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::env;
@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 const IMMUTABLE_KEYS: &[&str] = &["NEMO_GATE_TOKEN"];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EnvScope {
     WaMeta,
@@ -25,20 +25,22 @@ pub enum EnvScope {
     MpSilicio,
     TaSilicio,
     NemoGate,
+    DevSecrets,
 }
 
 impl EnvScope {
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::WaMeta => "wa_meta",
             Self::WaSupabase => "wa_supabase",
             Self::MpSilicio => "mp_silicio",
             Self::TaSilicio => "ta_silicio",
             Self::NemoGate => "nemo_gate",
+            Self::DevSecrets => "dev_secrets",
         }
     }
 
-    fn resolve_path(self) -> Result<PathBuf, GateError> {
+    pub(crate) fn resolve_path(self) -> Result<PathBuf, GateError> {
         let (env_vars, primary_rel, legacy_rel): (&[&str], &str, Option<&str>) = match self {
             Self::WaMeta => (
                 &["NEMO_ENV_WA_META", "META_ENV_FILE"],
@@ -65,6 +67,11 @@ impl EnvScope {
                 ".config/nemo-gate/env",
                 Some(".config/nemo-gate/nemo-gate.env"),
             ),
+            Self::DevSecrets => (
+                &["NEMO_ENV_DEV_SECRETS"],
+                ".config/nemo-gate/dev-secrets.env",
+                None,
+            ),
         };
         for env_var in env_vars {
             if let Ok(override_path) = env::var(env_var) {
@@ -73,6 +80,17 @@ impl EnvScope {
                     return Ok(PathBuf::from(trimmed));
                 }
             }
+        }
+        if cfg!(windows) {
+            let local_app = env::var("LOCALAPPDATA")
+                .or_else(|_| env::var("USERPROFILE"))
+                .or_else(|_| env::var("HOME"))
+                .map_err(|_| GateError::PolicyDenied("LOCALAPPDATA/USERPROFILE no definido".into()))?;
+            let win_root = PathBuf::from(local_app).join("nemo-gate");
+            return Ok(match self {
+                Self::NemoGate => win_root.join(".env"),
+                other => win_root.join("envs").join(format!("{}.env", other.as_str())),
+            });
         }
         let home = env::var("HOME").map_err(|_| GateError::PolicyDenied("HOME no definido".into()))?;
         let base = PathBuf::from(home);
@@ -97,6 +115,7 @@ pub enum EnvManageAction {
     CheckKeys,
     SetKey,
     UnsetKey,
+    SyncToPeer,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -115,13 +134,13 @@ pub struct EnvManageParams {
 pub fn env_manage_tool_schema() -> Value {
     json!({
         "name": "env_manage",
-        "description": "Gestion ciega de .env (5 scopes, 0600 atomico, sin exponer valores, NEMO_GATE_TOKEN inmutable).",
+        "description": "Gestion ciega .env (6 scopes, owner-only, sync_to_peer).",
         "inputSchema": {
             "type": "object",
             "required": ["action", "scope"],
             "properties": {
-                "action": { "type": "string", "enum": ["list_keys", "check_keys", "set_key", "unset_key"] },
-                "scope": { "type": "string", "enum": ["wa_meta", "wa_supabase", "mp_silicio", "ta_silicio", "nemo_gate"] },
+                "action": { "type": "string", "enum": ["list_keys", "check_keys", "set_key", "unset_key", "sync_to_peer"] },
+                "scope": { "type": "string", "enum": ["wa_meta", "wa_supabase", "mp_silicio", "ta_silicio", "nemo_gate", "dev_secrets"] },
                 "key": { "type": "string" },
                 "value": { "type": "string" },
                 "keys": { "type": "array", "items": { "type": "string" }, "maxItems": 32 }
@@ -131,7 +150,7 @@ pub fn env_manage_tool_schema() -> Value {
     })
 }
 
-fn validate_env_key(key: &str) -> Result<(), GateError> {
+pub(crate) fn validate_env_key(key: &str) -> Result<(), GateError> {
     if key.len() < 2 || key.len() > 64 {
         return Err(GateError::InvalidParams(
             "key debe tener entre 2 y 64 caracteres".into(),
@@ -159,7 +178,7 @@ fn validate_env_key(key: &str) -> Result<(), GateError> {
     Ok(())
 }
 
-fn parse_env_map(path: &Path) -> Result<BTreeMap<String, String>, GateError> {
+pub(crate) fn parse_env_map(path: &Path) -> Result<BTreeMap<String, String>, GateError> {
     if !path.exists() {
         return Ok(BTreeMap::new());
     }
@@ -192,7 +211,7 @@ fn parse_env_map(path: &Path) -> Result<BTreeMap<String, String>, GateError> {
     Ok(map)
 }
 
-fn write_env_atomic_0600(path: &Path, map: &BTreeMap<String, String>) -> Result<(), GateError> {
+pub(crate) fn write_env_atomic_0600(path: &Path, map: &BTreeMap<String, String>) -> Result<(), GateError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| {
             GateError::GitExec(format!("no se pudo crear {}: {e}", parent.display()))
@@ -237,7 +256,7 @@ fn write_env_atomic_0600(path: &Path, map: &BTreeMap<String, String>) -> Result<
     })
 }
 
-fn audit_env_op(action: &str, scope: EnvScope, key: &str, ok: bool) {
+pub(crate) fn audit_env_op(action: &str, scope: EnvScope, key: &str, ok: bool) {
     if let Some(logger) = AuditLogger::shared_host_logger() {
         let _ = logger.append(AuditInput {
             actor: "mcp".to_string(),
@@ -332,6 +351,9 @@ pub(crate) fn handle_env_manage_in_path(
                 "removed": removed
             }))
         }
+        EnvManageAction::SyncToPeer => Err(GateError::InvalidParams(
+            "sync_to_peer requiere ejecucion asincrona via handle_env_manage".into(),
+        )),
     }
 }
 
@@ -339,6 +361,9 @@ pub(crate) fn handle_env_manage_in_path(
 pub async fn handle_env_manage(params: Value) -> Result<Value, GateError> {
     let p: EnvManageParams = serde_json::from_value(params)
         .map_err(|e| GateError::InvalidParams(format!("parametros env_manage invalidos: {e}")))?;
+    if p.action == EnvManageAction::SyncToPeer {
+        return crate::peer_env::push_scope_to_peer(p.scope, &p.keys).await;
+    }
     let path = p.scope.resolve_path()?;
     handle_env_manage_in_path(&p, &path)
 }
@@ -406,7 +431,14 @@ mod tests {
         let names: Vec<&str> = scopes.iter().filter_map(|v| v.as_str()).collect();
         assert_eq!(
             names,
-            vec!["wa_meta", "wa_supabase", "mp_silicio", "ta_silicio", "nemo_gate"]
+            vec![
+                "wa_meta",
+                "wa_supabase",
+                "mp_silicio",
+                "ta_silicio",
+                "nemo_gate",
+                "dev_secrets"
+            ]
         );
     }
 }

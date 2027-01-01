@@ -195,6 +195,7 @@ pub async fn run(config: HttpConfig) -> Result<(), GateError> {
         .route("/oauth/token", post(oauth_token_handler))
         .route("/peer/v1/health", get(peer_health_handler))
         .route("/peer/v1/dispatch", post(peer_dispatch_handler))
+        .route("/peer/v1/env-sync", post(peer_env_sync_handler))
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .with_state(http_state);
 
@@ -236,6 +237,13 @@ async fn peer_dispatch_handler(
     body: axum::body::Bytes,
 ) -> Response {
     crate::peer::handle_peer_dispatch(&http_state.config.state, &headers, body).await
+}
+
+async fn peer_env_sync_handler(
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    crate::peer_env::handle_peer_env_sync(&headers, body).await
 }
 
 /// Redacta posibles tokens en la ruta para logs de stderr.
