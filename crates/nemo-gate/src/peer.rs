@@ -60,6 +60,7 @@ impl TargetNode {
 pub struct PeerConfig {
     pub node_id: String,
     pub peer_url: Option<String>,
+    pub fallback_url: Option<String>,
     pub secret: Option<String>,
 }
 
@@ -75,10 +76,14 @@ impl PeerConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| default_id.to_string());
-        let peer_url = std::env::var("NEMO_PEER_URL")
-            .ok()
-            .map(|s| s.trim().trim_end_matches('/').to_string())
-            .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
+        let parse_url = |var: &str| {
+            std::env::var(var)
+                .ok()
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        };
+        let peer_url = parse_url("NEMO_PEER_URL");
+        let fallback_url = parse_url("NEMO_PEER_FALLBACK_URL");
         let secret = std::env::var("NEMO_PEER_SECRET")
             .ok()
             .map(|s| s.trim().to_string())
@@ -86,8 +91,23 @@ impl PeerConfig {
         Self {
             node_id,
             peer_url,
+            fallback_url,
             secret,
         }
+    }
+
+    /// URLs candidatas en prioridad (primario LAN -> fallback Tailscale).
+    pub fn candidate_urls(&self) -> Vec<&str> {
+        let mut urls = Vec::with_capacity(2);
+        if let Some(u) = self.peer_url.as_deref() {
+            urls.push(u);
+        }
+        if let Some(f) = self.fallback_url.as_deref()
+            && !urls.contains(&f)
+        {
+            urls.push(f);
+        }
+        urls
     }
 }
 
@@ -233,38 +253,55 @@ pub fn build_ephemeral_branch(job_tag: &str) -> String {
     }
 }
 
-/// Probe de salud del peer con timeout acotado de 2 segundos.
-pub async fn probe_peer_health(cfg: &PeerConfig) -> Result<PeerHealth, GateError> {
-    let peer_url = cfg
-        .peer_url
-        .as_deref()
-        .ok_or_else(|| GateError::DaemonUnreachable("NEMO_PEER_URL no configurado".to_string()))?;
+/// Probe de salud del peer con timeout acotado de 2s por URL (LAN -> Tailscale fallback).
+pub async fn probe_peer_health(cfg: &PeerConfig) -> Result<(String, PeerHealth), GateError> {
+    let urls = cfg.candidate_urls();
+    if urls.is_empty() {
+        return Err(GateError::DaemonUnreachable(
+            "NEMO_PEER_URL no configurado".to_string(),
+        ));
+    }
     let secret = cfg
         .secret
         .as_deref()
         .ok_or_else(|| GateError::PolicyDenied("NEMO_PEER_SECRET no configurado".to_string()))?;
     let path = "/peer/v1/health";
-    let (ts, sig) = sign_peer_request(secret, unix_now_secs(), "GET", path, &[]);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(PEER_PROBE_TIMEOUT_MS))
         .build()
         .map_err(|e| GateError::DaemonUnreachable(format!("cliente peer fallo: {e}")))?;
-    let resp = client
-        .get(format!("{peer_url}{path}"))
-        .header(PEER_TS_HEADER, ts)
-        .header(PEER_SIG_HEADER, sig)
-        .send()
-        .await
-        .map_err(|e| GateError::DaemonUnreachable(format!("peer no responde en 2s: {e}")))?;
-    if !resp.status().is_success() {
-        return Err(GateError::DaemonUnreachable(format!(
-            "peer /peer/v1/health HTTP {}",
-            resp.status()
-        )));
+    let mut last_err = None;
+    for peer_url in urls {
+        let (ts, sig) = sign_peer_request(secret, unix_now_secs(), "GET", path, &[]);
+        match client
+            .get(format!("{peer_url}{path}"))
+            .header(PEER_TS_HEADER, ts)
+            .header(PEER_SIG_HEADER, sig)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                let health = resp.json::<PeerHealth>().await.map_err(|e| {
+                    GateError::Serialization(format!("respuesta peer health invalida: {e}"))
+                })?;
+                return Ok((peer_url.to_string(), health));
+            }
+            Ok(resp) => {
+                last_err = Some(GateError::DaemonUnreachable(format!(
+                    "peer {peer_url}/peer/v1/health HTTP {}",
+                    resp.status()
+                )));
+            }
+            Err(e) => {
+                last_err = Some(GateError::DaemonUnreachable(format!(
+                    "peer {peer_url} no responde en 2s: {e}"
+                )));
+            }
+        }
     }
-    resp.json::<PeerHealth>()
-        .await
-        .map_err(|e| GateError::Serialization(format!("respuesta peer health invalida: {e}")))
+    Err(last_err.unwrap_or_else(|| {
+        GateError::DaemonUnreachable("ningun peer disponible".to_string())
+    }))
 }
 
 /// Delega una herramienta (`dispatch_opencode` o `run_local_gate`) al nodo peer.
@@ -278,8 +315,8 @@ pub async fn maybe_forward_to_peer(
         return Ok(None);
     }
     let cfg = PeerConfig::from_env();
-    let (peer_url, secret) = match (cfg.peer_url.as_deref(), cfg.secret.as_deref()) {
-        (Some(u), Some(s)) => (u, s),
+    let secret = match cfg.secret.as_deref() {
+        Some(s) if !cfg.candidate_urls().is_empty() => s,
         _ if target == TargetNode::Auto => return Ok(None),
         _ => {
             return Err(GateError::DaemonUnreachable(
@@ -288,16 +325,16 @@ pub async fn maybe_forward_to_peer(
         }
     };
 
-    match probe_peer_health(&cfg).await {
-        Ok(h) if !h.busy && h.available_slots > 0 => {}
-        Ok(h) if target == TargetNode::Auto => {
+    let peer_url = match probe_peer_health(&cfg).await {
+        Ok((live_url, h)) if !h.busy && h.available_slots > 0 => live_url,
+        Ok((_, h)) if target == TargetNode::Auto => {
             eprintln!(
                 "[peer] nodo {} ocupado (slots={}); failover automatico a local",
                 h.node_id, h.available_slots
             );
             return Ok(None);
         }
-        Ok(h) => {
+        Ok((_, h)) => {
             return Err(GateError::PeerBusy(format!(
                 "nodo peer '{}' ocupado trabajando de forma independiente",
                 h.node_id
@@ -305,7 +342,7 @@ pub async fn maybe_forward_to_peer(
         }
         Err(_) if target == TargetNode::Auto => return Ok(None),
         Err(err) => return Err(err),
-    }
+    };
 
     let mut fwd_args = arguments.clone();
     if let Value::Object(ref mut map) = fwd_args {

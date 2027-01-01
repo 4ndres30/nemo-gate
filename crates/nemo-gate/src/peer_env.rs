@@ -153,16 +153,18 @@ pub(crate) fn apply_env_sync_in_path(
     Ok((synced, skipped))
 }
 
-/// Empuja claves de un scope local hacia el nodo peer sin exponer valores al LLM.
+/// Empuja claves de un scope local hacia el nodo peer (LAN -> Tailscale fallback) sin exponer valores.
 pub async fn push_scope_to_peer(
     scope: EnvScope,
     requested_keys: &[String],
 ) -> Result<Value, GateError> {
     let cfg = PeerConfig::from_env();
-    let peer_url = cfg
-        .peer_url
-        .as_deref()
-        .ok_or_else(|| GateError::DaemonUnreachable("NEMO_PEER_URL no configurado".to_string()))?;
+    let urls = cfg.candidate_urls();
+    if urls.is_empty() {
+        return Err(GateError::DaemonUnreachable(
+            "NEMO_PEER_URL no configurado".to_string(),
+        ));
+    }
     let secret = cfg
         .secret
         .as_deref()
@@ -185,20 +187,43 @@ pub async fn push_scope_to_peer(
     let req_body = PeerEnvSyncRequest { scope, entries };
     let bytes = serde_json::to_vec(&req_body)
         .map_err(|e| GateError::Serialization(format!("serializacion env-sync fallo: {e}")))?;
-    let (ts, sig) = sign_peer_request(secret, unix_now_secs(), "POST", PEER_ENV_SYNC_PATH, &bytes);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(PEER_ENV_SYNC_TIMEOUT_SECS))
         .build()
         .map_err(|e| GateError::DaemonUnreachable(format!("cliente env-sync fallo: {e}")))?;
-    let resp = client
-        .post(format!("{peer_url}{PEER_ENV_SYNC_PATH}"))
-        .header("content-type", "application/json")
-        .header(PEER_TS_HEADER, ts)
-        .header(PEER_SIG_HEADER, sig)
-        .body(bytes)
-        .send()
-        .await
-        .map_err(|e| GateError::DaemonUnreachable(format!("error enviando env-sync al peer: {e}")))?;
+
+    let mut last_err = None;
+    let mut resp_opt = None;
+    for peer_url in urls {
+        let (ts, sig) = sign_peer_request(secret, unix_now_secs(), "POST", PEER_ENV_SYNC_PATH, &bytes);
+        match client
+            .post(format!("{peer_url}{PEER_ENV_SYNC_PATH}"))
+            .header("content-type", "application/json")
+            .header(PEER_TS_HEADER, ts)
+            .header(PEER_SIG_HEADER, sig)
+            .body(bytes.clone())
+            .send()
+            .await
+        {
+            Ok(r) => {
+                resp_opt = Some(r);
+                break;
+            }
+            Err(e) => {
+                last_err = Some(GateError::DaemonUnreachable(format!(
+                    "error enviando env-sync a {peer_url}: {e}"
+                )));
+            }
+        }
+    }
+    let resp = match resp_opt {
+        Some(r) => r,
+        None => {
+            return Err(last_err.unwrap_or_else(|| {
+                GateError::DaemonUnreachable("ningun peer disponible".to_string())
+            }));
+        }
+    };
 
     let parsed: PeerEnvSyncResponse = resp
         .json()
