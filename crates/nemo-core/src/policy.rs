@@ -211,6 +211,7 @@ impl Policy {
     }
 
     pub fn load_from_text(text: &str) -> Result<Self, GateError> {
+        let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
         let raw: PolicyYaml = serde_yml::from_str(text).map_err(|error| {
             GateError::PolicyDenied(format!("policy.yaml invalido: {error}"))
         })?;

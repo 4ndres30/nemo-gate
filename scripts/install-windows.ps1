@@ -140,7 +140,7 @@ forbidden_paths:
   - ".git/config"
   - "policy.yaml"
 "@
-    Set-Content -Path $policyPath -Value $policyYaml -Encoding UTF8
+    Set-Content -Path $policyPath -Value $policyYaml -Encoding ASCII
     Set-OwnerOnlyAcl $policyPath
     Write-Step "policy.yaml creado con DACL owner-only en $policyPath"
 } else {
